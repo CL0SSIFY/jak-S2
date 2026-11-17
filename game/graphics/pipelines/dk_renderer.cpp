@@ -140,6 +140,12 @@ std::atomic<float> s_dk_pmode_alp{1.f};  // GOAL set_pmode_alp (EE thread), read
 // them and there is no OpenGL opt-out (gfx.cpp). jak3 keeps the per-pass opt-in files
 // until it renders right.
 bool dk_pass_on(GameVersion version, const char* file) {
+#if defined(__SWITCH2__)
+  // Switch 2 (AI-assisted): drako3d is the only renderer, so every game gets every dk pass.
+  (void)version;
+  (void)file;
+  return true;
+#endif
   if (version == GameVersion::Jak1 || version == GameVersion::Jak2) {
     return true;
   }

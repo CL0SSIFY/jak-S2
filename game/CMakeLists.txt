@@ -399,8 +399,17 @@ if(NINTENDO_SWITCH)
     # deko3d migration P1 (AI-assisted): libdeko3d ships in libnx/lib of the devkita64 image.
     # T101: link deko3d 0.5.0 built from third-party/deko3d instead of that libdeko3d.a, for the
     # blend-alpha and command-buffer-leak fixes in third-party/deko3d/PATCHES.md.
-    add_subdirectory(${CMAKE_SOURCE_DIR}/third-party/deko3d ${CMAKE_BINARY_DIR}/third-party/deko3d EXCLUDE_FROM_ALL)
-    target_link_libraries(runtime common fmt SDL3::SDL3 sound stb_image libco deko3d_patched nx)
+    if(NINTENDO_SWITCH2)
+        # Switch 2 (AI-assisted): drako3d (deko3d API, Ampere backend) from the ounce devkit,
+        # installed into $DEVKITPRO/libounce. It already carries both PATCHES.md fixes.
+        # kaihen-jit.o provides libounce's Jit hooks under kaiHEN (libkaihen/JIT.md).
+        target_include_directories(runtime PUBLIC ${CMAKE_SOURCE_DIR}/game/switch2/include)
+        target_link_libraries(runtime common fmt SDL3::SDL3 sound stb_image libco drako3d
+                              ${DEVKITPRO}/portlibs/switch2/lib/kaihen-jit.o nx)
+    else()
+        add_subdirectory(${CMAKE_SOURCE_DIR}/third-party/deko3d ${CMAKE_BINARY_DIR}/third-party/deko3d EXCLUDE_FROM_ALL)
+        target_link_libraries(runtime common fmt SDL3::SDL3 sound stb_image libco deko3d_patched nx)
+    endif()
 
     # deko3d migration P1.3 (AI-assisted): GLSL -> .dksh (UAM) -> embedded headers.
     include(${CMAKE_SOURCE_DIR}/cmake/Deko3dShaders.cmake)
@@ -428,7 +437,7 @@ if(NINTENDO_SWITCH)
 
     add_custom_command(
         OUTPUT ${_TF3_GEN}/tfrag3.vert.dksh ${_TF3_GEN}/tfrag3_vert_dksh.h
-        COMMAND python3 ${_TF3_PY}
+        COMMAND python3 ${_TF3_PY} --uam ${DK_UAM_EXE}
                 --input ${CMAKE_CURRENT_SOURCE_DIR}/graphics/deko3d_renderer/shaders/tfrag3.vert.glsl
                 --stage vert --output ${_TF3_GEN}/tfrag3.vert.dksh
         COMMAND ${CMAKE_COMMAND} -DIN=${_TF3_GEN}/tfrag3.vert.dksh
@@ -442,7 +451,7 @@ if(NINTENDO_SWITCH)
 
     add_custom_command(
         OUTPUT ${_TF3_GEN}/tfrag3.frag.dksh ${_TF3_GEN}/tfrag3_frag_dksh.h
-        COMMAND python3 ${_TF3_PY}
+        COMMAND python3 ${_TF3_PY} --uam ${DK_UAM_EXE}
                 --input ${CMAKE_CURRENT_SOURCE_DIR}/graphics/deko3d_renderer/shaders/tfrag3.frag.glsl
                 --stage frag --output ${_TF3_GEN}/tfrag3.frag.dksh
         COMMAND ${CMAKE_COMMAND} -DIN=${_TF3_GEN}/tfrag3.frag.dksh
@@ -481,7 +490,7 @@ if(NINTENDO_SWITCH)
         string(REGEX MATCH "[a-z]+$" _stage ${_sh})
         add_custom_command(
             OUTPUT ${_TF3_GEN}/${_sh}.dksh ${_TF3_GEN}/${_nm}_dksh.h
-            COMMAND python3 ${_TF3_PY}
+            COMMAND python3 ${_TF3_PY} --uam ${DK_UAM_EXE}
                     --input ${CMAKE_CURRENT_SOURCE_DIR}/graphics/deko3d_renderer/shaders/${_sh}.glsl
                     --stage ${_stage} --output ${_TF3_GEN}/${_sh}.dksh
             COMMAND ${CMAKE_COMMAND} -DIN=${_TF3_GEN}/${_sh}.dksh
@@ -536,7 +545,7 @@ if(NINTENDO_SWITCH)
         string(REGEX MATCH "[a-z]+$" _stage ${_sh})
         add_custom_command(
             OUTPUT ${_TF3_GEN}/${_nm}.dksh ${_TF3_GEN}/${_nm}_dksh.h
-            COMMAND python3 ${_TF3_PY}
+            COMMAND python3 ${_TF3_PY} --uam ${DK_UAM_EXE}
                     --input ${CMAKE_CURRENT_SOURCE_DIR}/graphics/deko3d_renderer/shaders/${_sh}.glsl
                     --stage ${_stage} --output ${_TF3_GEN}/${_nm}.dksh
             COMMAND ${CMAKE_COMMAND} -DIN=${_TF3_GEN}/${_nm}.dksh
@@ -575,7 +584,7 @@ if(NINTENDO_SWITCH)
         string(REGEX MATCH "[a-z]+$" _stage ${_sh})
         add_custom_command(
             OUTPUT ${_TF3_GEN}/${_nm}.dksh ${_TF3_GEN}/${_nm}_dksh.h
-            COMMAND python3 ${_TF3_PY}
+            COMMAND python3 ${_TF3_PY} --uam ${DK_UAM_EXE}
                     --input ${CMAKE_CURRENT_SOURCE_DIR}/graphics/deko3d_renderer/shaders/${_sh}.glsl
                     --stage ${_stage} --game jak2 --output ${_TF3_GEN}/${_nm}.dksh
             COMMAND ${CMAKE_COMMAND} -DIN=${_TF3_GEN}/${_nm}.dksh

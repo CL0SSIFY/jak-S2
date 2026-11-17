@@ -57,7 +57,13 @@ inline void flush_icache(void* addr, int size) {
  * Makes EE instructions visible through their executable mapping.
  */
 inline void flush_icache_goal(u32 goal_addr, u32 size) {
+#if defined(__SWITCH2__)
+  // kaiHEN JIT (AI-assisted): writes land in a staging buffer; publishing copies them to the
+  // executable mapping (and does the cache maintenance), so the plain flush is not enough.
+  switch2_jit_publish(goal_addr, size);
+#else
   flush_icache(g_ee_main_mem_exec + goal_addr, (int)size);
+#endif
 }
 
 #ifdef __aarch64__

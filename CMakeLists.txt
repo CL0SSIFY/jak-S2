@@ -343,13 +343,25 @@ endif()
 build_third_party_lib(libco libco)
 build_third_party_lib(zstd libzstd_static)
 
+# deko3d shader compiler: uam on Switch 1, uam2 (drako3d) on Switch 2 -- Switch2.cmake sets it.
+if(NINTENDO_SWITCH)
+    set(DK_UAM_EXE "${DEVKITPRO}/tools/bin/uam" CACHE FILEPATH "deko3d/drako3d shader compiler")
+endif()
+
 # build SDL
 if(NINTENDO_SWITCH)
     # No SDL3 port exists for Switch -- devkitPro only ships SDL2. game/'s SDL3 call sites are
     # routed through game/switch/sdl3_compat.h (a real compat shim, not a rebuild) instead, so
     # SDL3::SDL3 just needs to resolve to devkitPro's actual SDL2 + its Switch-specific deps.
     add_library(SDL3_switch_compat INTERFACE)
-    target_link_libraries(SDL3_switch_compat INTERFACE SDL2 SDL2main EGL glapi drm_nouveau)
+    if(NINTENDO_SWITCH2)
+        # Switch 2 (AI-assisted): drako3d is the only renderer -- no Mesa/EGL, no GL fallback.
+        # SDL2's SDL_egl.o still references EGL; failing stand-ins, linked after SDL2.
+        add_library(switch2_egl_stubs STATIC ${CMAKE_SOURCE_DIR}/game/switch2/egl_stubs.c)
+        target_link_libraries(SDL3_switch_compat INTERFACE SDL2 SDL2main switch2_egl_stubs)
+    else()
+        target_link_libraries(SDL3_switch_compat INTERFACE SDL2 SDL2main EGL glapi drm_nouveau)
+    endif()
     add_library(SDL3::SDL3 ALIAS SDL3_switch_compat)
 else()
     include(SDLOptions)

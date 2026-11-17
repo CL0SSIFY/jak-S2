@@ -107,6 +107,45 @@ u8* g_ee_main_mem = nullptr;
 u8* g_ee_main_mem_exec = nullptr;
 #if defined(__SWITCH__)
 static Jit g_ee_jit;
+#if defined(__SWITCH2__)
+#include "game/switch/boot_log.h"
+
+// kaihen.h pulls in <switch.h>; declare the one call and its range type instead (same reason
+// as codegen.h: switch/types.h's u128 typedef clashes with common_types.h). Layout matches
+// KaihenJitRange in kaihen/protocol.h.
+extern "C" {
+typedef struct {
+  u64 offset;
+  u64 size;
+} KaihenJitRange;
+Result kaihenJitPublishRanges(Jit* code, const KaihenJitRange* ranges, size_t count);
+}
+static bool g_jit_aliased = false;  // libnx-style RW/RX alias (no kaiHEN): just flush caches
+
+void switch2_jit_publish(u32 goal_addr, u32 size) {
+  if (!size) {
+    return;
+  }
+  if (!g_jit_aliased) {
+    KaihenJitRange range{goal_addr, size};
+    Result rc = kaihenJitPublishRanges(&g_ee_jit, &range, 1);
+    if (R_SUCCEEDED(rc)) {
+      return;
+    }
+    // LibnxError_JitUnavailable here means RW and RX alias the same memory (not running under
+    // kaiHEN's JIT provider), so the plain cache flush below is correct from now on.
+    if (R_VALUE(rc) != MAKERESULT(Module_Libnx, LibnxError_JitUnavailable)) {
+      char buf[96];
+      snprintf(buf, sizeof(buf), "[jit] FATAL: publish 0x%x+0x%x rc=0x%x\n", goal_addr, size, rc);
+      switch_boot_log(buf);
+      abort();
+    }
+    g_jit_aliased = true;
+  }
+  armDCacheFlush(g_ee_main_mem + goal_addr, size);
+  armICacheInvalidate(g_ee_main_mem_exec + goal_addr, size);
+}
+#endif
 // Diagnostic-only: lg:: logging isn't visibly routed anywhere reachable from the host while
 // bringing up the Switch port, so boot-order issues get traced via a plain SD card text file
 // instead (same technique switch_jit_test.cpp used successfully). Raw open/write/close rather

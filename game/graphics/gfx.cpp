@@ -198,6 +198,22 @@ u32 Init(GameVersion version) {
   // decision). jak3 still needs gk_dk3d.txt. For jak2/jak3 a failure before a display
   // exists still falls back to OpenGL in the same boot (the deko3d path never initializes
   // SDL video, so GL can still come up afterwards); jak1 has no fallback.
+#if defined(__SWITCH2__)
+  // Switch 2 (AI-assisted): drako3d is the only renderer for every game. The build links no
+  // Mesa/EGL, so there is nothing to fall back to.
+  if (g_main_thread_id == std::this_thread::get_id()) {
+    switch_run_logf("[gfx] Switch 2: drako3d renderer");
+    g_global_settings.renderer = GetRenderer(GfxPipeline::Deko3D);
+    if (GetCurrentRenderer()->init(g_global_settings) == 0 &&
+        Display::InitMainDisplay(640, 480, title.c_str(), g_global_settings, version) == 0) {
+      switch_run_logf("[gfx] renderer: %s", GetCurrentRenderer()->name);
+      return 0;
+    }
+  }
+  switch_run_logf("[gfx] drako3d init failed (Switch 2 has no OpenGL fallback)");
+  lg::error("Gfx::Init error: drako3d init failed");
+  return 1;
+#else
   if (dk_renderer::kill_switch_present(version) && g_main_thread_id == std::this_thread::get_id()) {
     switch_run_logf("[gfx] deko3d selected (jak1/jak2 default) -> trying deko3d renderer");
     g_global_settings.renderer = GetRenderer(GfxPipeline::Deko3D);
@@ -215,6 +231,7 @@ u32 Init(GameVersion version) {
     GetCurrentRenderer()->exit();
     SDL_Quit();
   }
+#endif  // __SWITCH2__
 #endif
 
   {

@@ -45,7 +45,7 @@ function(dk_add_shaders out_headers_var gen_dir)
 
         add_custom_command(
             OUTPUT ${header} ${dksh}
-            COMMAND ${DEVKITPRO}/tools/bin/uam --stage ${stage} -o ${dksh} ${shader}
+            COMMAND ${DK_UAM_EXE} --stage ${stage} -o ${dksh} ${shader}
             COMMAND ${CMAKE_COMMAND} -DIN=${dksh} -DOUT=${header} -DNAME=${name} -P ${_DK_SHADERS_DIR}/EmbedBinary.cmake
             DEPENDS ${shader} ${_DK_SHADERS_DIR}/EmbedBinary.cmake
             COMMENT "uam ${name}"
