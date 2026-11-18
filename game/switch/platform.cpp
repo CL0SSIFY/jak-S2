@@ -65,11 +65,60 @@ MemInfo get_memory_info() {
   return result;
 }
 
+#ifdef __SWITCH2__
+// Switch 2 (AI-assisted): the handheld panel is 1920x1080; docked follows the TV output
+// setting AM reports (3840x2160 on a 4K TV, 1920x1080 on a 1080p one), clamped to
+// 720p..4K. Optional cap for performance: sdmc:/switch/<game>/gk_maxres.txt holding a
+// height (720 / 1080 / 1440 / 2160); the width follows at 16:9.
+static DisplaySize switch2_apply_maxres_cap(DisplaySize s) {
+  // Read once: this is called again later (panel-height queries) from other threads, and
+  // fsdev is not thread-safe. The first call is at window creation, before the game threads.
+  static const int cap_h = [] {
+    int h = 0;
+    if (FILE* f = fopen(SWITCH_LOG_PATH("gk_maxres.txt"), "r")) {
+      if (fscanf(f, "%d", &h) != 1) {
+        h = 0;
+      }
+      fclose(f);
+    }
+    return h;
+  }();
+  if (cap_h >= 720 && cap_h < s.h) {
+    s = {cap_h * 16 / 9, cap_h};
+  }
+  return s;
+}
+#endif
+
+bool is_docked() {
+  return appletGetOperationMode() == AppletOperationMode_Console;
+}
+
 DisplaySize get_display_size_for_operation_mode() {
+#ifdef __SWITCH2__
+  if (appletGetOperationMode() == AppletOperationMode_Handheld) {
+    return switch2_apply_maxres_cap({1920, 1080});
+  }
+  s32 w = 0, h = 0;
+  if (R_FAILED(appletGetDefaultDisplayResolution(&w, &h)) || w <= 0 || h <= 0) {
+    w = 1920;
+    h = 1080;
+  }
+  if (w > 3840 || h > 2160) {
+    w = 3840;
+    h = 2160;
+  }
+  if (w < 1280 || h < 720) {
+    w = 1280;
+    h = 720;
+  }
+  return switch2_apply_maxres_cap({(int)w, (int)h});
+#else
   if (appletGetOperationMode() == AppletOperationMode_Handheld) {
     return {1280, 720};
   }
   return {1920, 1080};
+#endif
 }
 
 // FIX 73c (AI-assisted): the size the SDL window (and therefore the nwindow swapchain)
@@ -641,12 +690,17 @@ static char s_exc_buf[2048];
 // situation we are trying to report on. So: open the file once, at startup, and keep the
 // descriptor. At death time the write path is then a bare write()+fsync() syscall pair.
 static std::atomic_int s_fatal_fd{-1};
+// Path for the death-time fallback below, built here (startup) because the exception handler
+// must not allocate: SWITCH_LOG_PATH builds a std::string since the game is chosen at runtime.
+// (AI-assisted)
+static char s_fatal_path[96];
 
 void switch_fatal_channel_open() {
   if (s_fatal_fd.load(std::memory_order_relaxed) >= 0) {
     return;
   }
-  int fd = open(SWITCH_LOG_PATH("gk_fatal.txt"), O_WRONLY | O_CREAT | O_APPEND, 0644);
+  snprintf(s_fatal_path, sizeof(s_fatal_path), "%s", SWITCH_LOG_PATH("gk_fatal.txt"));
+  int fd = open(s_fatal_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd >= 0) {
     s_fatal_fd.store(fd, std::memory_order_relaxed);
   }
@@ -664,7 +718,19 @@ static void switch_exc_write(const char* data, int len) {
   }
   // Fallback: open per call. Closed immediately so a half-initialised or smashed fsdev
   // state cannot leave us holding anything.
-  fd = open(SWITCH_LOG_PATH("gk_fatal.txt"), O_WRONLY | O_CREAT | O_APPEND, 0644);
+  const char* path = s_fatal_path;
+  if (path[0] == 0) {
+    // Channel not opened yet (death before main() set it up). Single-game builds know the
+    // path at compile time; the multi-game launcher has nothing safe to use.
+#if defined(SWITCH_GAME_NAME)
+    path = "sdmc:/switch/" SWITCH_GAME_NAME "/gk_fatal.txt";
+#elif !defined(SWITCH_GAME_MULTI)
+    path = SWITCH_LOG_PATH("gk_fatal.txt");  // legacy build: a plain literal
+#else
+    return;
+#endif
+  }
+  fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd >= 0) {
     ssize_t ignored = write(fd, data, (size_t)len);
     (void)ignored;

@@ -757,6 +757,10 @@ static bool ensure_readback_resources(uint32_t w, uint32_t h) {
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, dkdev::device_handle());
     qm.flags = DkQueueFlags_Graphics;
+    // Switch 2 (AI-assisted): same 1 MB queue command memory as dk_device.cpp
+    // queue_maker_defaults (default 64 KB ran out in dkQueueSubmitCommands on Ampere).
+    qm.commandMemorySize = 1024 * 1024;
+    qm.flushThreshold = 128 * 1024;
     s_rbQueue = dkQueueCreate(&qm);
     if (s_rbQueue == nullptr) {
       switch_run_logf("[dk] rt readback resources failed (queue)");

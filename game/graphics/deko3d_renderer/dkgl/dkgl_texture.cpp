@@ -121,6 +121,26 @@ FboObj* fbo_by_id(u32 id) {
   return f->live ? f : nullptr;
 }
 
+// Switch 2 (AI-assisted): free a dkgl texture's dk image when it is dropped (respecify /
+// delete). P8 left them allocated "by design", harmless while the frame size never changed;
+// with dock/undock resizes every switch leaked the previous set of frame-sized render targets
+// (run 14: pool 160 -> 186 -> 232 -> 298 -> 324 MB over four resizes). dktexgpu::release()
+// frees kReleaseDelay presents later, so frames still in flight keep a valid image.
+// Not freed: the frame depth alias (owned by dkdev) and ids exported to the TexturePool
+// (a tbp slot may still name them). Switch 1 keeps the P8 behaviour.
+void drop_dk_image(u32 dk_id) {
+#if defined(__SWITCH2__)
+  if (dk_id == 0 || dk_id == g_frame_depth_tex || g_exported.count(dk_id) != 0) {
+    return;
+  }
+  if (dkdev::is_up() && dktexgpu::active()) {
+    dktexgpu::release(dk_id);
+  }
+#else
+  (void)dk_id;
+#endif
+}
+
 // Create the dktexgpu render target on first need. Returns 0 ONLY if the Switch-side
 // create fails; on host (no dk device) materializes to a deterministic fake id so
 // tests can assert "second resolve -> same id, one creation".
@@ -175,7 +195,8 @@ void delete_textures(int n, const u32* in) {
   for (int i = 0; i < n; ++i) {
     TexObj* t = tex_by_gl(in[i]);
     if (t) {
-      *t = TexObj{};  // drops dk_tex_id: the image memory is NOT freed (P8, by design)
+      drop_dk_image(t->dk_tex_id);  // S2: freed; S1: P8, the image memory is kept
+      *t = TexObj{};
     }
     for (auto it = g_exported.begin(); it != g_exported.end();) {
       it = it->second == in[i] ? g_exported.erase(it) : std::next(it);
@@ -314,6 +335,7 @@ bool tex_image_2d(int level, u32 internal_format, int w, int h, u32 format, u32 
       if (t->dk_tex_id != 0) {
         ++g_respecify_count;
       }
+      drop_dk_image(t->dk_tex_id);
       t->dk_tex_id = 0;
       t->was_rendered_to = false;
       t->barrier_done = false;
@@ -596,7 +618,8 @@ void renderbuffer_storage(u32 internal_format, int w, int h) {
     ++g_bad_tex_format_count;  // colour renderbuffers: no user
   }
   if (t->w != w || t->h != h) {
-    t->dk_tex_id = 0;  // respecified: a new image is materialized lazily (old one not freed, P8)
+    drop_dk_image(t->dk_tex_id);  // S2: freed (dock/undock resizes); S1: P8, kept
+    t->dk_tex_id = 0;  // respecified: a new image is materialized lazily
   }
   t->w = w;
   t->h = h;

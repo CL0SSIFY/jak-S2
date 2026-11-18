@@ -13,8 +13,12 @@
  * Each install already owns sdmc:/switch/<game>/ (the NRO, data/, saves and GOAL logs all live
  * there), so put these there too. Without SWITCH_GAME_NAME, keep the original root paths.
  */
-#ifdef SWITCH_GAME_NAME
-#define SWITCH_LOG_PATH(file_name) "sdmc:/switch/" SWITCH_GAME_NAME "/" file_name
+#include "common/util/switch_game.h"
+
+#ifdef SWITCH_HAS_GAME_DIR
+// Runtime, not a literal: the multi-game NRO picks the game at startup. The temporary lives
+// until the end of the full expression, which is all open() needs. (AI-assisted)
+#define SWITCH_LOG_PATH(file_name) (switch_game_dir() + "/" file_name).c_str()
 #else
 #define SWITCH_LOG_PATH(file_name) "sdmc:/" file_name
 #endif

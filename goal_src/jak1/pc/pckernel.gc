@@ -24,6 +24,45 @@
   (set! (-> *setting-control* default play-hints) (-> obj memcard-play-hints?))
   obj)
 
+;; Switch (AI-assisted, user decision 2026-11-18): Jak 1 runs at 60 fps while docked.
+;; Jak 1's 300 ticks/s allow 100 fps, but 100 only paces on a 120 Hz screen with VRR (the
+;; Switch 2 handheld screen); a TV without VRR shows 60 frames while the game steps 1/100 s
+;; per frame = ~60% speed. So docked, a >60 setting is parked here and 60 is used; undocking
+;; restores it. The parked value is what gets saved (commit-to-file below). Jak 2 is not
+;; affected (its 120 divides 120 Hz).
+(define *switch-undocked-fps* 0) ;; 0 = no docked override active
+
+(defmethod update-to-os ((obj pc-settings-jak1))
+  (when (= (pc-get-os) 'switch)
+    (defun-extern set-video-mode symbol none)
+    (cond
+      ((pc-switch-docked?)
+       (cond
+         ((> (-> obj target-fps) 60)
+          (set! *switch-undocked-fps* (-> obj target-fps))
+          (set-frame-rate! obj 60 #t)
+          (set-video-mode (-> *setting-control* default video-mode)))
+         ((and (nonzero? *switch-undocked-fps*) (!= (-> obj target-fps) 60))
+          ;; the player picked another rate (30) while docked: that is the new setting
+          (set! *switch-undocked-fps* 0))))
+      ((nonzero? *switch-undocked-fps*)
+       (set-frame-rate! obj *switch-undocked-fps* #t)
+       (set-video-mode (-> *setting-control* default video-mode))
+       (set! *switch-undocked-fps* 0))))
+  (call-parent-method obj)
+  (none))
+
+(defmethod commit-to-file ((obj pc-settings-jak1))
+  ;; never save the docked 60 over the player's own setting
+  (cond
+    ((nonzero? *switch-undocked-fps*)
+     (let ((docked-fps (-> obj target-fps)))
+       (set! (-> obj target-fps) *switch-undocked-fps*)
+       (call-parent-method obj)
+       (set! (-> obj target-fps) docked-fps)))
+    (else (call-parent-method obj)))
+  (none))
+
 (defmethod set-game-setting! ((obj pc-settings-jak1) (setting symbol) (value symbol))
   (case setting
     (('video-mode)

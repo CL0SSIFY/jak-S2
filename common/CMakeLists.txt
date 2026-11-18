@@ -100,6 +100,7 @@ add_library(common
         ${COMMON_DIALOGS_SRC}
         util/diff.cpp
         util/FileUtil.cpp
+        util/switch_game.cpp
         util/font/dbs/font_db_jak1.cpp
         util/font/dbs/font_db_jak2.cpp
         util/font/dbs/font_db_jak3.cpp

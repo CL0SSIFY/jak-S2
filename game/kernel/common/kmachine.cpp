@@ -39,6 +39,9 @@
 #include <unistd.h>
 #include "game/switch/boot_log.h"
 #include "game/switch/platform.h"
+#if defined(__SWITCH2__)
+#include "game/graphics/pipelines/dk_device.h"
+#endif
 
 static void boot_log_km(const char* msg) {
   switch_boot_log(msg);
@@ -754,6 +757,12 @@ s64 pc_get_panel_height() {
 }
 
 s64 pc_get_active_display_refresh_rate() {
+#if defined(__SWITCH2__)
+  // Switch 2 (AI-assisted): report the highest refresh the screen offers (120 handheld, the
+  // TV's rate docked) so Jak 1's menu can offer 100 fps. Checked BEFORE the SDL display:
+  // Jak 1 has one, and SDL's compat layer always says 60 Hz (sdl3_compat.h).
+  return dkdev::display_max_refresh_hz();
+#endif
   if (Display::GetMainDisplay()) {
     return Display::GetMainDisplay()->get_display_manager()->get_active_display_refresh_rate();
   }
@@ -1159,8 +1168,15 @@ void pc_set_frame_rate(int rate) {
   // FIX 8a: the console display is 60Hz. A pc-settings file saved by an older build can
   // still carry 100/150 from the PC-style carousell; anything above 60 can't be
   // presented anyway and only makes the frame limiter fight vsync.
-  if (rate > 60) {
-    rate = 60;
+  // Switch 2 (AI-assisted): the screen does 120 Hz (dk_renderer asks VI2 for it above 60),
+  // so the cap is 120 there. Jak 1's menu offers 100, Jak 2's 120.
+#if defined(__SWITCH2__)
+  constexpr int kMaxRate = 120;
+#else
+  constexpr int kMaxRate = 60;
+#endif
+  if (rate > kMaxRate) {
+    rate = kMaxRate;
   }
 #endif
   Gfx::g_global_settings.target_fps = rate;
@@ -1222,6 +1238,18 @@ void pc_set_gfx_hack(u64 which, u32 symptr) {
       Gfx::g_global_settings.hack_no_tex = symbol_to_bool(symptr);
       break;
   }
+}
+
+/*!
+ * Switch (AI-assisted): #t while the console is docked. Jak 1 uses it to run at 60 fps docked
+ * (user decision 2026-11-18: 100 fps needs VRR, which a TV usually lacks). #f off-Switch.
+ */
+u64 pc_switch_docked() {
+#ifdef __SWITCH__
+  return bool_to_symbol(switch_platform::is_docked());
+#else
+  return bool_to_symbol(false);
+#endif
 }
 
 u32 pc_get_os() {
@@ -1504,6 +1532,7 @@ void init_common_pc_port_functions(
   // -- OTHER --
   // Return the current OS as a symbol. Actually returns what it was compiled for!
   make_func_symbol_func("pc-get-os", (void*)pc_get_os);
+  make_func_symbol_func("pc-switch-docked?", (void*)pc_switch_docked);
   make_func_symbol_func("pc-get-unix-timestamp", (void*)pc_get_unix_timestamp);
   make_func_symbol_func("pc-treat-pad0-as-pad1", (void*)pc_treat_pad0_as_pad1);
   make_func_symbol_func("pc-is-imgui-visible?", (void*)pc_is_imgui_visible);

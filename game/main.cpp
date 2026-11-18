@@ -30,7 +30,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <chrono>
+#include "common/util/switch_game.h"
 #include "game/switch/boot_log.h"
+#include "game/switch/game_select.h"
 #include "game/switch/platform.h"
 #include "game/switch/run_log.h"
 #include "game/switch/safe_stdout.h"
@@ -44,7 +46,18 @@ static void boot_log_main(const char* msg) {
 // forwarder run shows this line but no "[main] entered", the death sits between the ctor
 // array and main; if even this line is absent, the process died inside libnx init/crt0
 // (before our code exists). switch_boot_log only touches function-local statics and a raw
-// open/write/fsync, so it is safe from a constructor at any priority.
+// open/write/fsync, so it is safe from a constructor at any priority. (Its first call also
+// builds the log path as a std::string, since the game can be chosen at runtime -- fine here:
+// the heap is up before constructors run.)
+#ifdef SWITCH_GAME_MULTI
+// Multi-game NRO (SWITCH_GAME=all): pick the game before ANY other constructor or main() runs,
+// because the boot/run/stdout logs open their sdmc:/switch/<game>/ files on first use and keep
+// the fd. Priority 101 = first user constructor. (AI-assisted)
+__attribute__((constructor(101))) static void switch_multi_game_picker_ctor() {
+  switch_run_game_picker();
+}
+#endif
+
 __attribute__((constructor)) static void fix62a_ctor_breadcrumb() {
   switch_boot_log("[ctor] FIX62a: ctors reached (libnx __appInit survived)\n");
 }
@@ -145,7 +158,9 @@ int main(int argc, char** argv) {
   // the process. That was the intro "freeze": see game/switch/safe_stdout.h for the full
   // stack. The replacement serialises on SWITCH_FS_LOCK() and never reports failure.
   switch_install_safe_stdout();
-  boot_log_main("[main] stdout redirected to " SWITCH_LOG_PATH("gk_stdout.txt") " (safe sink)\n");
+  boot_log_main((std::string("[main] stdout redirected to ") + SWITCH_LOG_PATH("gk_stdout.txt") +
+                 " (safe sink)\n")
+                    .c_str());
 #endif
   ArgumentGuard u8_guard(argc, argv);
 #if defined(__SWITCH__)
@@ -176,12 +191,12 @@ int main(int argc, char** argv) {
   // InitGoalProto() to open a DECI2 handshake expecting a real goalc REPL to connect -- nothing
   // will ever connect to a standalone .nro, so that stalls boot forever.
   game_args = {"-boot", "-fakeiso"};
-#ifdef SWITCH_GAME_NAME
+#ifdef SWITCH_HAS_GAME_DIR
   // Switch homebrew has no command line, so --game can't be passed. The NRO is therefore
   // built per-game (SWITCH_GAME in the root CMakeLists, set by scripts/build-switch.sh) and
   // the selection is baked in here. Everything downstream -- data dir (FileUtil's
   // get_current_executable_path), saves, logs -- follows sdmc:/switch/<game>/.
-  game_name = SWITCH_GAME_NAME;
+  game_name = switch_game_name();
 #endif
 #endif
 #if !defined(__SWITCH__)

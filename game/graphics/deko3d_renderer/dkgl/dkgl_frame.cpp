@@ -2041,8 +2041,26 @@ bool glow_begin() {
   if (idx < 0) {
     return false;
   }
-  // the probe samples the frame depth: alias it once (the image is made once at device init)
+  // the probe samples the frame depth: alias it, and alias it AGAIN after a swapchain resize
+  // (Switch 2 dock/undock re-creates the depth image -- run 12: the stale alias pointed at the
+  // freed one and Jak 2 faulted the GPU, DkResult_Fail 0x367, right after every resize).
+  // dkdev::resize() idles the GPU first, so rewriting the descriptor here is safe.
+  static int s_alias_w = 0, s_alias_h = 0;
+  if (s_frame_depth_alias != 0 && (s_alias_w != s_fb_w || s_alias_h != s_fb_h)) {
+    if (dktexgpu::alias_external_image(s_frame_depth_alias, dkdev::frame_depth_image(), s_fb_w,
+                                       s_fb_h) == 0) {
+      switch_run_logf("[dkgl] glow: frame depth re-alias FAILED, glow disabled");
+      s_glow.reset();
+      return false;
+    }
+    switch_run_logf("[dkgl] glow: frame depth re-aliased %dx%d -> %dx%d", s_alias_w, s_alias_h,
+                    s_fb_w, s_fb_h);
+    s_alias_w = s_fb_w;
+    s_alias_h = s_fb_h;
+  }
   if (s_frame_depth_alias == 0) {
+    s_alias_w = s_fb_w;
+    s_alias_h = s_fb_h;
     s_frame_depth_alias =
         dktexgpu::alias_external_image(0, dkdev::frame_depth_image(), s_fb_w, s_fb_h);
     if (s_frame_depth_alias == 0) {

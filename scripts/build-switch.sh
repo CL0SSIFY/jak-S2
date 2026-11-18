@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the OpenGOAL runtime as a Nintendo Switch NRO.
-# SWITCH_GAME (default jak1) bakes in which game the NRO boots -- pass jak2 for Jak II.
+# SWITCH_GAME (default jak1) bakes in which game the NRO boots -- pass jak2 for Jak II, or
+# "all" for one launcher NRO that asks at startup (package with package-switch-launcher.sh).
 # Each game must be packaged into its own sdmc:/switch/<game>/ folder (package-switch.sh).
 # SWITCH2=1 builds for Switch 2 (libounce + drako3d, no OpenGL; image: docker/Switch2.Dockerfile).
 set -euo pipefail
@@ -50,7 +51,8 @@ cmake -S "${ROOT}" -B "${BUILD_DIR}" -G "${GENERATOR}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTATICALLY_LINK=ON \
   -DBUILD_TESTING=OFF \
-  -DSWITCH_GAME="${SWITCH_GAME}"
+  -DSWITCH_GAME="${SWITCH_GAME}" \
+  -DSWITCH2_DK_DEBUG="${SWITCH2_DK_DEBUG:-OFF}"
 
 cmake --build "${BUILD_DIR}" --target gk_nro --parallel "${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 

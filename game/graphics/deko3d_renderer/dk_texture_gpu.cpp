@@ -46,7 +46,18 @@ namespace dktexgpu {
 
 // 48 MB of image memblock, all 0x1000-aligned. 0x3000000 is a DK_MEMBLOCK_ALIGNMENT
 // (0x1000; deko3d.h:140) multiple, so no rounding is needed.
+#if defined(__SWITCH2__)
+// Switch 2 (AI-assisted): 512 MB. Jak 2's GL effects (BlitDisplays copies, blur copiers, glow
+// chain) allocate frame-sized render targets from this pool; at 1440p/4K (docked) they filled
+// the 96 MB and level textures stopped uploading (run 13: mem=98304KB, fail=471314 -> missing
+// textures). The S2 process has ~9 GB, ~7.5 GB free in game.
+constexpr uint32_t kImgPoolBytes = 512u * 1024 * 1024;
+#else
 constexpr uint32_t kImgPoolBytes = 0x6000000;  // T88: 96 MB (mip chains add ~1/3)
+#endif
+uint32_t pool_mb() {
+  return kImgPoolBytes >> 20;
+}
 
 // 2048 slots; index = the dktex::TextureStore slot. DkImage is a 128-B opaque VALUE
 // struct (DK_DECL_OPAQUE, deko3d.h:82), so a plain C array (no map, no new/delete)

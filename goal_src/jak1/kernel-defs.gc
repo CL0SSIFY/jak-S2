@@ -532,6 +532,7 @@
 (define-extern pc-get-display-name (function int string symbol))
 
 (define-extern pc-get-os (function symbol))
+(define-extern pc-switch-docked? (function symbol))
 
 (define-extern pc-get-window-size (function (pointer int64) (pointer int64) none))
 

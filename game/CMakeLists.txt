@@ -368,6 +368,8 @@ set(RUNTIME_SOURCE
         sce/stubs.cpp
         settings/settings.cpp
         switch/platform.cpp
+        switch/game_select.cpp
+        switch/launcher_ui.cpp
         system/background_worker.cpp
         system/Deci2Server.cpp
         system/hid/devices/dualsense_effects.cpp
@@ -404,7 +406,15 @@ if(NINTENDO_SWITCH)
         # installed into $DEVKITPRO/libounce. It already carries both PATCHES.md fixes.
         # kaihen-jit.o provides libounce's Jit hooks under kaiHEN (libkaihen/JIT.md).
         target_include_directories(runtime PUBLIC ${CMAKE_SOURCE_DIR}/game/switch2/include)
-        target_link_libraries(runtime common fmt SDL3::SDL3 sound stb_image libco drako3d
+        # SWITCH2_DK_DEBUG=ON links libdrako3dd.a: drako3d errors then reach dk_debug_cb
+        # (function name + message in gk_run_log.txt) instead of a bare diagAbort code.
+        option(SWITCH2_DK_DEBUG "Link the debug drako3d (libdrako3dd) for diagnostics" OFF)
+        if(SWITCH2_DK_DEBUG)
+            set(DRAKO3D_LIB drako3dd)
+        else()
+            set(DRAKO3D_LIB drako3d)
+        endif()
+        target_link_libraries(runtime common fmt SDL3::SDL3 sound stb_image libco ${DRAKO3D_LIB}
                               ${DEVKITPRO}/portlibs/switch2/lib/kaihen-jit.o nx)
     else()
         add_subdirectory(${CMAKE_SOURCE_DIR}/third-party/deko3d ${CMAKE_BINARY_DIR}/third-party/deko3d EXCLUDE_FROM_ALL)
@@ -661,7 +671,12 @@ if(NINTENDO_SWITCH)
     # 2026-11-15 (AI-assisted, user choice): the home-menu icon is the OpenGOAL logo again
     # (gk-logo-jakN.jpg = the FIX 61 app256 masks as 256x256 JPEG; hbmenu only reads JPEG).
     # The box-art gk-icon-jakN.jpg files stay as the fallback.
-    if(SWITCH_GAME STREQUAL "jak2")
+    if(SWITCH_GAME STREQUAL "all")
+        # Multi-game launcher (AI-assisted): generic OpenGOAL title + icon.
+        set(GK_NRO_TITLE "OpenGOAL")
+        set(GK_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-icon-opengoal.jpg")
+        set(GK_NRO_ICON_FALLBACK "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-icon.jpg")
+    elseif(SWITCH_GAME STREQUAL "jak2")
         set(GK_NRO_TITLE "Jak II")
         set(GK_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-logo-jak2.jpg")
         set(GK_NRO_ICON_FALLBACK "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-icon-jak2.jpg")
@@ -683,6 +698,11 @@ if(NINTENDO_SWITCH)
     # baked into the NRO's NACP section -- changing it means rebuilding the NRO.
     # OpenGOAL's own credit stays in CREDITS.md / the repository README.
     set(GK_NRO_AUTHOR "fildicio")
+    if(SWITCH_GAME STREQUAL "all")
+        # Multi-game launcher (AI-assisted, user decision 2026-11-17): no author line in hbmenu;
+        # credit lives on the repository page.
+        set(GK_NRO_AUTHOR " ")
+    endif()
     set(GK_NRO_VERSION "1.0.0")
 
     if(NOT EXISTS "${GK_NRO_ICON}")

@@ -125,6 +125,12 @@ void switch_clock_tick();
  */
 DisplaySize get_display_size_for_operation_mode();
 
+/*!
+ * True while the console is docked (appletGetOperationMode() == Console). Declaration only,
+ * same no-libnx-in-headers rule. Jak 1 uses it (pc-switch-docked?) for its docked 60 fps rule.
+ */
+bool is_docked();
+
 // FIX 73c: the size the window/swapchain was actually created with (see platform.cpp).
 // Reads must never resize anything -- DECLARATION ONLY, same rule as above.
 void set_created_window_size(int w, int h);

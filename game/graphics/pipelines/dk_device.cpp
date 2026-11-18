@@ -20,6 +20,7 @@
 #include <string.h>
 #include <switch.h>
 #include <unistd.h>
+#include <algorithm>  // std::min (clamp_to_fb)
 #include <atomic>  // frame grab: s_grabRequest (combo -> present path)
 #include "dksh/splash_vert.h"
 #include "dksh/splash_frag.h"
@@ -184,6 +185,11 @@ DkImage s_fb[kSwapImages];
 // world-pass hook. The hook is null unless gk_dktfrag.txt turned the tfrag pass on.
 DkMemBlock s_depthMem = nullptr;
 DkImage s_depth;
+// Switch 2 (AI-assisted): drako3d's Ampere swapchain cannot ask the compositor for the vertical
+// flip that OriginLowerLeft needs (its TODO(S2)), so each frame is flipped here before present.
+DkMemBlock s_flipMem = nullptr;
+DkImage s_flipTmp;
+bool s_have_flip = false;
 bool s_have_depth = false;
 void (*s_world)(int, int) = nullptr;
 // T84 (AI-assisted): GPU timestamps between world passes. Per slice kGpuMarks 16-byte
@@ -275,8 +281,21 @@ uint32_t align_up(uint32_t v, uint32_t a) {
 
 void dk_debug_cb(void*, const char* context, DkResult result, const char* message) {
   // deko3d calls this on API misuse/failure; the log line is the diagnostic.
-  switch_run_logf("[dk] debug ctx=%s result=%d msg=%s", context ? context : "?", (int)result,
-                  message ? message : "?");
+  // "FATAL" makes a non-success line forensic (written to the card at once): with the debug
+  // drako3d (SWITCH2_DK_DEBUG) an error comes through here right before the abort.
+  switch_run_logf("[dk] debug%s ctx=%s result=%d msg=%s", result != DkResult_Success ? " FATAL" : "",
+                  context ? context : "?", (int)result, message ? message : "?");
+}
+
+//! Switch 2 (AI-assisted): drako3d's default queue command memory (64 KB = 16 fence slices of
+//! 4 KB, flush threshold 8 KB) ran out in dkQueueSubmitCommands when Jak 2 created a new save:
+//! "add-mem callback did not add enough command memory" (DkResult_OutOfMemory, abort 0x767,
+//! hw-logs/2026-11-17-run7-newsave). Ampere writes more queue words than Maxwell, so give every
+//! queue 1 MB (64 KB slices, 128 KB threshold). Same values on Switch 1 are harmless.
+void queue_maker_defaults(DkQueueMaker* qm, DkDevice dev) {
+  dkQueueMakerDefaults(qm, dev);
+  qm->commandMemorySize = 1024 * 1024;
+  qm->flushThreshold = 128 * 1024;
 }
 
 DkMemBlock make_block(uint32_t size, uint32_t flags, const char* what) {
@@ -383,6 +402,20 @@ void record_splash_3d(uint32_t fb_w, uint32_t fb_h) {
 }  // namespace
 
 HeapInfo heap_info() {
+#ifdef __SWITCH2__
+  // Switch 2 (AI-assisted): libounce's malloc is mimalloc, whose mallinfo() is all zeros and
+  // which takes the whole heap up front (sbrk has nothing left), so the newlib figures below
+  // read 0 MB free and the budget check refused to start the renderer. Ask libounce instead.
+  // heapGetFreeSize() is a lower bound (whole free 64 KiB units), fine for a budget check.
+  HeapInfo s2{};
+  const unsigned long long total = heapGetTotalSize();
+  const unsigned long long free_b = heapGetFreeSize();
+  s2.arena_bytes = total;
+  s2.free_in_arena = free_b;
+  s2.in_use_bytes = total > free_b ? total - free_b : 0;
+  s2.unreserved_bytes = 0;
+  return s2;
+#endif
   struct mallinfo mi = mallinfo();
   HeapInfo h{};
   h.arena_bytes = mi.arena;
@@ -397,9 +430,13 @@ HeapInfo heap_info() {
 
 void log_heap(const char* tag) {
   const HeapInfo h = heap_info();
+#ifdef __SWITCH2__
+  const unsigned long long span = heapGetTotalSize();
+#else
   const unsigned long long span =
       (fake_heap_start && fake_heap_end) ? (unsigned long long)(fake_heap_end - fake_heap_start)
                                          : 0;
+#endif
   switch_run_logf("[heap] %-16s span=%llu MB arena=%llu MB in_use=%llu MB free=%llu MB "
                   "(arena %llu + unreserved %llu)",
                   tag, span >> 20, h.arena_bytes >> 20, h.in_use_bytes >> 20,
@@ -418,6 +455,79 @@ void set_swap_interval(unsigned interval) {
   if (s_swap) {
     dkSwapchainSetSwapInterval(s_swap, interval);
   }
+}
+
+bool set_frame_rate_above_60(unsigned fps) {
+#if defined(__SWITCH2__)
+  if (!s_swap) {
+    return false;
+  }
+  const unsigned at120 = fps > 120 ? 120 : fps;
+  const Result rc = nwindowSetFrameRates(nwindowGetDefault(), at120, 60, true);
+  switch_run_logf("[dk] frame rates %u@120Hz / 60@60Hz requested rc=0x%x", at120, (unsigned)rc);
+  return R_SUCCEEDED(rc);
+#else
+  (void)fps;
+  return false;
+#endif
+}
+
+unsigned display_refresh_hz() {
+#if defined(__SWITCH2__)
+  Vi2Display* disp = nullptr;
+  u32 hz = 0;
+  bool vrr = false;
+  if (R_SUCCEEDED(nwindowGetVi2Display(nwindowGetDefault(), &disp)) && disp &&
+      R_SUCCEEDED(vi2QueryDisplayRefreshRate(disp, &hz, &vrr))) {
+    return hz;
+  }
+#endif
+  return 0;
+}
+
+#if defined(__SWITCH2__)
+static std::atomic<unsigned> s_maxRefreshHz{0};
+static std::atomic<int> s_bufferMaxLevel{-1};
+#endif
+
+void poll_display_caps() {
+#if defined(__SWITCH2__)
+  Vi2Display* disp = nullptr;
+  Vi2DisplayModeCapability cap = {};
+  if (R_SUCCEEDED(nwindowGetVi2Display(nwindowGetDefault(), &disp)) && disp &&
+      R_SUCCEEDED(vi2QueryDisplayModeCapability(disp, &cap))) {
+    const unsigned hz = ((cap.refresh_rates | cap.refresh_rates_secondary) & 2) ? 120 : 60;
+    if (s_maxRefreshHz.exchange(hz) != hz) {
+      switch_run_logf("[dk] display max refresh %u Hz (caps 0x%llx/0x%llx)", hz,
+                      (unsigned long long)cap.refresh_rates,
+                      (unsigned long long)cap.refresh_rates_secondary);
+    }
+    // Buffer max resolution level 0..3 (pixel sizes undocumented in libounce). Logged on change
+    // so the level <-> resolution mapping can be read off hardware logs.
+    u32 level = 0;
+    if (R_SUCCEEDED(vi2QueryDisplayBufferMaxResolution(disp, &level)) &&
+        s_bufferMaxLevel.exchange((int)level) != (int)level) {
+      switch_run_logf("[dk] display buffer max resolution level %u", level);
+    }
+  }
+#endif
+}
+
+int display_buffer_max_level() {
+#if defined(__SWITCH2__)
+  return s_bufferMaxLevel.load(std::memory_order_relaxed);
+#else
+  return -1;
+#endif
+}
+
+unsigned display_max_refresh_hz() {
+#if defined(__SWITCH2__)
+  const unsigned hz = s_maxRefreshHz.load(std::memory_order_relaxed);
+  return hz ? hz : 60;  // before the first poll: the safe answer
+#else
+  return 0;
+#endif
 }
 
 unsigned long long pool_bytes() {
@@ -459,7 +569,7 @@ void shutdown() {
   }
   // T21: tear down the P2.3 buffer-pool memblock in the same loop (order: right after s_dataMem).
   DkMemBlock* blocks[] = {&s_splashMem, &s_dataMem, &s_poolMem, &s_codeMem,
-                          &s_fbMem,     &s_depthMem, &s_tsMem,   &s_grabMem};
+                          &s_fbMem,     &s_depthMem, &s_tsMem,   &s_grabMem, &s_flipMem};
   for (DkMemBlock* b : blocks) {
     if (*b) {
       dkMemBlockDestroy(*b);
@@ -469,6 +579,7 @@ void shutdown() {
   s_grabBytes = 0;
   s_grabPending = ~0u;
   s_have_depth = false;
+  s_have_flip = false;
   if (s_dev) {
     dkDeviceDestroy(s_dev);
     s_dev = nullptr;
@@ -494,6 +605,31 @@ void shutdown() {
   s_have_tfrag3 = false;  // T33b: re-zero the tfrag3 loaded-bool (DkShader has no destroy; memblock teardown above handles the code region)
   s_pool_bytes = 0;
   s_up = false;
+}
+
+// Colour layout flags picked in init() (compression on/off); resize() reuses them.
+static uint32_t s_fbLayoutFlags = 0;
+
+// Swapchain colour + Z24S8 depth layouts for a w x h frame (T60 depth: deko3d Example04 flags).
+static void make_fb_layouts(int w, int h, DkImageLayout* fb, uint32_t* fbSize, DkImageLayout* depth,
+                     uint32_t* depthSize) {
+  DkImageLayoutMaker lm;
+  dkImageLayoutMakerDefaults(&lm, s_dev);
+  lm.flags = s_fbLayoutFlags;
+  lm.format = DkImageFormat_RGBA8_Unorm;
+  lm.dimensions[0] = (uint32_t)w;
+  lm.dimensions[1] = (uint32_t)h;
+  dkImageLayoutInitialize(fb, &lm);
+  *fbSize = align_up((uint32_t)dkImageLayoutGetSize(fb), dkImageLayoutGetAlignment(fb));
+
+  DkImageLayoutMaker dlm;
+  dkImageLayoutMakerDefaults(&dlm, s_dev);
+  dlm.flags = DkImageFlags_UsageRender | DkImageFlags_HwCompression;
+  dlm.format = DkImageFormat_Z24S8;
+  dlm.dimensions[0] = (uint32_t)w;
+  dlm.dimensions[1] = (uint32_t)h;
+  dkImageLayoutInitialize(depth, &dlm);
+  *depthSize = align_up((uint32_t)dkImageLayoutGetSize(depth), dkImageLayoutGetAlignment(depth));
 }
 
 bool init(int fb_width, int fb_height) {
@@ -540,25 +676,10 @@ bool init(int fb_width, int fb_height) {
     }
     switch_run_logf("[dk] frame target compression %s", no_comp ? "OFF (gk_dk_nofbcomp.txt)" : "ON");
   }
-  lm.format = DkImageFormat_RGBA8_Unorm;
-  lm.dimensions[0] = (uint32_t)fb_width;
-  lm.dimensions[1] = (uint32_t)fb_height;
-  DkImageLayout fbLayout;
-  dkImageLayoutInitialize(&fbLayout, &lm);
-  const uint32_t fbSize =
-      align_up((uint32_t)dkImageLayoutGetSize(&fbLayout), dkImageLayoutGetAlignment(&fbLayout));
-
-  // T60: Z24S8 depth buffer, same flags as deko3d Example04 (L238).
-  DkImageLayoutMaker dlm;
-  dkImageLayoutMakerDefaults(&dlm, s_dev);
-  dlm.flags = DkImageFlags_UsageRender | DkImageFlags_HwCompression;
-  dlm.format = DkImageFormat_Z24S8;
-  dlm.dimensions[0] = (uint32_t)fb_width;
-  dlm.dimensions[1] = (uint32_t)fb_height;
-  DkImageLayout depthLayout;
-  dkImageLayoutInitialize(&depthLayout, &dlm);
-  const uint32_t depthSize = align_up((uint32_t)dkImageLayoutGetSize(&depthLayout),
-                                      dkImageLayoutGetAlignment(&depthLayout));
+  s_fbLayoutFlags = lm.flags;
+  DkImageLayout fbLayout, depthLayout;
+  uint32_t fbSize = 0, depthSize = 0;
+  make_fb_layouts(fb_width, fb_height, &fbLayout, &fbSize, &depthLayout, &depthSize);
 
   // Budget check BEFORE any big allocation (see file comment).
   const unsigned long long need = (unsigned long long)kSwapImages * fbSize + kDataPool + kCodePool +
@@ -627,6 +748,14 @@ bool init(int fb_width, int fb_height) {
     dkImageInitialize(&s_fb[i], &fbLayout, s_fbMem, i * fbSize);
     swapImgs[i] = &s_fb[i];
   }
+#ifdef __SWITCH2__
+  s_flipMem = make_block(fbSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "flip");
+  if (s_flipMem) {
+    dkImageInitialize(&s_flipTmp, &fbLayout, s_flipMem, 0);
+    s_have_flip = true;
+  }
+  switch_run_logf("[dk] S2 present flip %s", s_have_flip ? "on" : "FAILED (image upside down)");
+#endif
   // T60: not fatal when it fails -- only the tfrag world pass needs it.
   s_depthMem = make_block(depthSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "depth");
   if (s_depthMem) {
@@ -646,7 +775,7 @@ bool init(int fb_width, int fb_height) {
   }
 
   DkQueueMaker qm;
-  dkQueueMakerDefaults(&qm, s_dev);
+  queue_maker_defaults(&qm, s_dev);
   qm.flags = DkQueueFlags_Graphics;
   s_queue = dkQueueCreate(&qm);
   DkCmdBufMaker cm;
@@ -660,7 +789,7 @@ bool init(int fb_width, int fb_height) {
   {
     // T58: dedicated upload queue (same maker + flags as s_queue). Not fatal if it fails.
     DkQueueMaker uqm;
-    dkQueueMakerDefaults(&uqm, s_dev);
+    queue_maker_defaults(&uqm, s_dev);
     uqm.flags = DkQueueFlags_Graphics;
     s_upQueue = dkQueueCreate(&uqm);
     if (s_upQueue) {
@@ -1155,10 +1284,27 @@ void rebind_frame_target() {
   dkCmdBufSetScissors(s_cmd, 0, &sc, 1);
 }
 
+// Switch 2 (AI-assisted): keep a frame-copy source rect inside the current swapchain image.
+// Run 11: right after a 4K -> 1440p resize, Jak 2's BlitDisplays still asked for a 3840x2160
+// source; reading past the smaller image faulted the GPU (drako3d DkResult_Fail, 0x367).
+// False = nothing left to copy.
+bool clamp_to_fb(DkImageRect* r) {
+  if (r->x >= (uint32_t)s_fb_w || r->y >= (uint32_t)s_fb_h) {
+    return false;
+  }
+  r->width = std::min<uint32_t>(r->width, (uint32_t)s_fb_w - r->x);
+  r->height = std::min<uint32_t>(r->height, (uint32_t)s_fb_h - r->y);
+  return r->width > 0 && r->height > 0;
+}
+
 void blit_frame_to(const DkImageView* dst, const DkImageRect* src_rect, const DkImageRect* dst_rect,
                    uint32_t flags) {
+  DkImageRect src = *src_rect;
+  if (!clamp_to_fb(&src)) {
+    return;
+  }
   dkCmdBufBarrier(s_cmd, DkBarrier_Full, 0);
-  dkCmdBufBlitImage(s_cmd, &s_curFbView, src_rect, dst, dst_rect, flags, 0);
+  dkCmdBufBlitImage(s_cmd, &s_curFbView, &src, dst, dst_rect, flags, 0);
   dkCmdBufBarrier(s_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
 }
 
@@ -1173,9 +1319,98 @@ void blit_prev_frame_to(const DkImageView* dst, const DkImageRect* src_rect,
   }
   DkImageView prev;
   dkImageViewDefaults(&prev, &s_fb[s_prevImg]);
+  DkImageRect src = *src_rect;
+  if (!clamp_to_fb(&src)) {
+    return;
+  }
+  if (s_have_flip) {
+    // Switch 2 (AI-assisted): the presented image was flipped to top-down by the S2 present
+    // flip, while the frame being recorded is still bottom-up (OriginLowerLeft). Mirror the
+    // source rect and flip it back, or Jak 2's pause backdrop (BUCKET_3) shows upside down.
+    src.y = (uint32_t)s_fb_h - (src.y + src.height);
+    flags ^= DkBlitFlag_FlipY;
+  }
   dkCmdBufBarrier(s_cmd, DkBarrier_Full, 0);
-  dkCmdBufBlitImage(s_cmd, &prev, src_rect, dst, dst_rect, flags, 0);
+  dkCmdBufBlitImage(s_cmd, &prev, &src, dst, dst_rect, flags, 0);
   dkCmdBufBarrier(s_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+}
+
+int fb_width() {
+  return s_fb_w;
+}
+
+int fb_height() {
+  return s_fb_h;
+}
+
+bool resize(int w, int h) {
+  if (!s_up || w <= 0 || h <= 0 || (w == s_fb_w && h == s_fb_h)) {
+    return s_up;
+  }
+  const u64 t0 = armGetSystemTick();
+  // Switch 2 dock/undock (AI-assisted): nothing may still read or write the old images.
+  dkQueueWaitIdle(s_queue);
+  if (s_upQueue) {
+    dkQueueWaitIdle(s_upQueue);
+  }
+  // drako3d's swapchain destructor takes its image off the display and waits for the
+  // releases before the memory goes away (ampere/dk_swapchain.cpp ~Swapchain).
+  dkSwapchainDestroy(s_swap);
+  s_swap = nullptr;
+  DkMemBlock* blocks[] = {&s_fbMem, &s_depthMem, &s_flipMem};
+  for (DkMemBlock* b : blocks) {
+    if (*b) {
+      s_pool_bytes -= dkMemBlockGetSize(*b);
+      dkMemBlockDestroy(*b);
+      *b = nullptr;
+    }
+  }
+  s_have_depth = false;
+  s_have_flip = false;
+  s_prevImg = -1;  // the pause backdrop must not copy from a freed image
+
+  DkImageLayout fbLayout, depthLayout;
+  uint32_t fbSize = 0, depthSize = 0;
+  make_fb_layouts(w, h, &fbLayout, &fbSize, &depthLayout, &depthSize);
+  s_fbMem = make_block(kSwapImages * fbSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "fb");
+  if (!s_fbMem) {
+    // Nothing to present into: the renderer cannot continue (same outcome as a failed init).
+    switch_run_logf("[dk] resize %dx%d FAILED: fb memblock (%u KB)", w, h, kSwapImages * fbSize / 1024);
+    s_up = false;
+    return false;
+  }
+  DkImage const* swapImgs[kSwapImages];
+  for (unsigned i = 0; i < kSwapImages; i++) {
+    dkImageInitialize(&s_fb[i], &fbLayout, s_fbMem, i * fbSize);
+    swapImgs[i] = &s_fb[i];
+  }
+#ifdef __SWITCH2__
+  s_flipMem = make_block(fbSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "flip");
+  if (s_flipMem) {
+    dkImageInitialize(&s_flipTmp, &fbLayout, s_flipMem, 0);
+    s_have_flip = true;
+  }
+#endif
+  s_depthMem = make_block(depthSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "depth");
+  if (s_depthMem) {
+    dkImageInitialize(&s_depth, &depthLayout, s_depthMem, 0);
+    s_have_depth = true;
+  }
+  NWindow* win = nwindowGetDefault();
+  nwindowSetDimensions(win, (u32)w, (u32)h);
+  DkSwapchainMaker sm;
+  dkSwapchainMakerDefaults(&sm, s_dev, win, swapImgs, kSwapImages);
+  s_swap = dkSwapchainCreate(&sm);
+  if (!s_swap) {
+    switch_run_logf("[dk] resize %dx%d FAILED: dkSwapchainCreate", w, h);
+    s_up = false;
+    return false;
+  }
+  switch_run_logf("[dk] resized %dx%d -> %dx%d (flip %d depth %d), %.1f ms", s_fb_w, s_fb_h, w, h,
+                  (int)s_have_flip, (int)s_have_depth, ms_since(t0));
+  s_fb_w = w;
+  s_fb_h = h;
+  return true;
 }
 
 void gpu_mark(int i) {
@@ -1422,6 +1657,22 @@ FrameTiming present_frame(bool show_splash) {
       switch_run_logf("[grab] grab memblock FAILED - frame not captured");
     }
   }
+#ifdef __SWITCH2__
+  if (s_have_flip) {
+    // Lower-left origin stores the frame upside down; Switch 1's compositor flipped it on
+    // present, Switch 2's doesn't (see s_flipMem). Flip into a scratch image and back, on the
+    // 2D engine, ordered after the 3D work with full barriers.
+    DkImageView frameView, tmpView;
+    dkImageViewDefaults(&frameView, &s_fb[img]);
+    dkImageViewDefaults(&tmpView, &s_flipTmp);
+    const DkImageRect r = {0, 0, 0, (uint32_t)s_fb_w, (uint32_t)s_fb_h, 1};
+    dkCmdBufBarrier(s_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    dkCmdBufBlitImage(s_cmd, &frameView, &r, &tmpView, &r, DkBlitFlag_FlipY, 0);
+    dkCmdBufBarrier(s_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    dkCmdBufBlitImage(s_cmd, &tmpView, &r, &frameView, &r, 0, 0);
+    dkCmdBufBarrier(s_cmd, DkBarrier_Full, 0);
+  }
+#endif
   dkCmdBufSignalFence(s_cmd, &s_sliceFence[slice], true);
   const DkCmdList list = dkCmdBufFinishList(s_cmd);
   ft.record_ms = ms_since(t);

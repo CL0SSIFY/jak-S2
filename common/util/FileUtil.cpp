@@ -17,6 +17,7 @@
 #include "common/common_types.h"
 #include "common/util/BinaryReader.h"
 #include "common/util/FsLock.h"
+#include "common/util/switch_game.h"
 #include "common/util/string_util.h"
 #include "common/util/unicode_util.h"
 
@@ -176,8 +177,10 @@ std::string get_current_executable_path() {
   // NROs are built per-game (-DSWITCH_GAME=jak1/jak2/jak3, see the root CMakeLists), so
   // each game's install lives at sdmc:/switch/<game>/ with its own data/, saves
   // and logs. Without the define, keep the original jak1-only location.
-#ifdef SWITCH_GAME_NAME
-  return "sdmc:/switch/" SWITCH_GAME_NAME "/gk.nro";
+#ifdef SWITCH_HAS_GAME_DIR
+  // Multi-game NRO: still sdmc:/switch/<chosen game>/gk.nro, so data/ resolves per game even
+  // though the launcher itself lives in sdmc:/switch/opengoal/. (AI-assisted)
+  return switch_game_dir() + "/gk.nro";
 #else
   return "sdmc:/switch/jak1/gk.nro";
 #endif

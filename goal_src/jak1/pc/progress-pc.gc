@@ -103,6 +103,10 @@
 
 ;; Switch port: the console display is 60Hz, so the only useful targets are 30 and 60.
 (def-progress-carousell *carousell-frame-rate-30-60* (30fps 60fps))
+;; Switch 2 (AI-assisted): the screen can run at 120 Hz, which paces 100 fps (exactly with
+;; VRR). 120 itself is not offered: Jak 1's 300 ticks/s only divide into 60/100/150, and 150
+;; is above any Switch 2 refresh rate (vsync is always on there, so it would run at 80% speed).
+(def-progress-carousell *carousell-frame-rate-30-100* (30fps 60fps 100fps))
 
 (define *carousell-frame-rate* *carousell-frame-rate-150fps*)
 
@@ -2060,7 +2064,10 @@
   (set! (-> *options-remap* (progress-screen graphic-settings)) *graphic-options-pc*)
   (let ((max-refresh-rate (pc-get-active-display-refresh-rate)))
     (cond
-      ((= (pc-get-os) 'switch) (set! *carousell-frame-rate* *carousell-frame-rate-30-60*))
+      ;; Switch 1 reports 0 Hz; Switch 2 reports its highest refresh (120 handheld).
+      ((= (pc-get-os) 'switch)
+       (set! *carousell-frame-rate*
+             (if (>= max-refresh-rate 120) *carousell-frame-rate-30-100* *carousell-frame-rate-30-60*)))
       ((> max-refresh-rate 100) (set! *carousell-frame-rate* *carousell-frame-rate-150fps*))
       ((> max-refresh-rate 60) (set! *carousell-frame-rate* *carousell-frame-rate-100fps*))))
   (set! (-> *options-remap* (progress-screen sound-settings)) *sound-options-pc*)
@@ -2703,6 +2710,7 @@
                   (if (= (pc-get-os) 'switch)
                     (case (-> *pc-settings* target-fps)
                       ((30) (set! (-> *progress-carousell* int-backup) 0))
+                      ((100) (set! (-> *progress-carousell* int-backup) 2))
                       (else (set! (-> *progress-carousell* int-backup) 1)))
                     (case (-> *pc-settings* target-fps)
                       ((60) (set! (-> *progress-carousell* int-backup) 0))
@@ -2804,6 +2812,7 @@
                (if (= (pc-get-os) 'switch)
                  (case (-> *progress-carousell* int-backup)
                    ((0) (set-frame-rate! *pc-settings* 30 #t))
+                   ((2) (set-frame-rate! *pc-settings* 100 #t))
                    (else (set-frame-rate! *pc-settings* 60 #t)))
                  (case (-> *progress-carousell* int-backup)
                    ((0) (set-frame-rate! *pc-settings* 60 #t))

@@ -45,6 +45,8 @@ namespace dktexgpu {
 // False when the memblock does not allocate or the store fails to init (the
 // memblock is destroyed if the store init fails, and active() stays false).
 bool init();
+//! Size of the image memblock in MB (512 on Switch 2, 96 on Switch 1).
+uint32_t pool_mb();
 
 // Free the image memblock (if any) and re-zero all state. Safe to call when
 // init() never ran or failed (active() == false): it is a no-op then.

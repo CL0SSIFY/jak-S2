@@ -8,6 +8,8 @@
 
 #include "kmemcard.h"
 
+#include "common/util/switch_game.h"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -55,9 +57,9 @@ static void mc_trace_persist(const std::string& line) {
   if (g_mc_trace_fd < 0) {
     // Per-game install dir (SWITCH_GAME in the root CMakeLists); the jak1 fallback keeps
     // NROs built before per-game selection tracing to the same place they always did.
-#ifdef SWITCH_GAME_NAME
-    g_mc_trace_fd =
-        open("sdmc:/switch/" SWITCH_GAME_NAME "/mc-trace.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
+#ifdef SWITCH_HAS_GAME_DIR
+    g_mc_trace_fd = open((switch_game_dir() + "/mc-trace.txt").c_str(),
+                         O_WRONLY | O_CREAT | O_APPEND, 0644);
 #else
     g_mc_trace_fd = open("sdmc:/switch/jak1/mc-trace.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
 #endif

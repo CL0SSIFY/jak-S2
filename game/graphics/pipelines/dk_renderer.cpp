@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>  // T24: strlen() while assembling the soak telemetry line
+#include "common/util/switch_game.h"  // Switch 2: Jak 1 docked 60 fps rule
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -919,6 +920,10 @@ class DkDisplay : public GfxDisplay {
   float m_last_pmode_alp = 1.f;  // GL OpenGLRenderer::m_last_pmode_alp
   bool m_seen_chain = false;
   unsigned m_swap_interval = ~0u;  // force the first frame to apply it
+  unsigned m_frames_since_caps = 0;  // poll_display_caps() cadence
+  int m_opmode = -1;  // Switch 2: last operation mode seen (dock/undock -> resize)
+  unsigned m_frames_since_res = 0;  // docked resolution re-check cadence
+  int m_max_docked_h = 0;  // largest docked default resolution seen this session
   int m_op_mode = -1;             // docked/handheld state for P1.2b change logging (T09)
   bool m_focused = true;          // pause present while out of focus (T10 / P1.2b)
 
@@ -1000,11 +1005,26 @@ void DkDisplay::process_events() {
   }
   const int mode = dkdev::operation_mode();
   if (mode != m_op_mode) {
-    switch_run_logf("[dk] operation mode: %s (swapchain stays at boot size until P1.2b resize)",
+    switch_run_logf("[dk] operation mode: %s",
                     mode ? "docked" : "handheld");
     m_op_mode = mode;
   }
 }
+
+#if defined(__SWITCH2__)
+// Jak 1 runs at 60 while docked (user decision 2026-11-18; GOAL pckernel.gc parks the >60
+// setting). The renderer applies the same rule itself so a saved 100 is never presented
+// docked, even for the few seconds before GOAL's override runs (run 11: 60->120->60 Hz TV
+// mode flips = extra multi-second freezes). Other games: the target as set.
+static float effective_target_fps() {
+  static const bool s_jak1 = strcmp(switch_game_name(), "jak1") == 0;
+  const float fps = Gfx::g_global_settings.target_fps;
+  if (s_jak1 && fps > 60.0f && dkdev::operation_mode() == 1) {
+    return 60.0f;
+  }
+  return fps;
+}
+#endif
 
 void DkDisplay::render() {
   if (m_first) {
@@ -1016,9 +1036,8 @@ void DkDisplay::render() {
     // T48 (AI-assisted, P2.3): bring up the 48 MB texture image pool HERE, on the render
     // thread, so the T47 owner-thread guard records this thread as the only uploader.
     const bool tex_ok = dktexgpu::init();
-    switch_run_logf("[dk] tex pool init: %s",
-                    tex_ok ? "ok (96 MB image memblock, render thread owns uploads)"
-                           : "FAILED (telemetry stays 'tex -')");
+    switch_run_logf("[dk] tex pool init: %s (%u MB image memblock, render thread owns uploads)",
+                    tex_ok ? "ok" : "FAILED (telemetry stays 'tex -')", dktexgpu::pool_mb());
     if (tex_ok && dkload_present()) {
       dk_loader_start();  // T49
     }
@@ -1030,6 +1049,52 @@ void DkDisplay::render() {
   m_display_manager->process_ee_events();
   m_input_manager->process_ee_events();
   m_display_manager->set_game_size(Gfx::g_global_settings.lbox_w, Gfx::g_global_settings.lbox_h);
+#if defined(__SWITCH2__)
+  // Switch 2 (AI-assisted, user request): follow dock/undock live. Docked runs at the TV's
+  // resolution (higher clocks there), handheld at 1080p. Replaces FIX 73c's "decided once at
+  // launch" on S2. Done here, before anything of this frame is recorded, so the whole frame
+  // (native passes + dkgl viewport via set_frame_size) uses the new size.
+  {
+    const int opmode = dkdev::operation_mode();  // 1 = docked, 0 = handheld
+    const bool mode_changed = opmode != m_opmode;
+    const bool first = m_opmode < 0;  // init already sized the swapchain for this mode
+    m_opmode = opmode;
+    // Run 9: right after docking the system still reported the handheld default resolution
+    // (Jak 2 docked -> target 1920x1080 on a 4K TV). So while docked, re-check about once a
+    // second as well; that also follows a TV resolution change. One applet IPC per second.
+    const bool recheck = opmode == 1 && (++m_frames_since_res % 60) == 0;
+    if (!first && (mode_changed || recheck)) {
+      auto size = switch_platform::get_display_size_for_operation_mode();
+      // User rule (2026-11-18, "option 3"): docked 60 fps = the TV's resolution (4K60); docked
+      // 100/120 fps = 2560x1440 when the display can do 1440p. Switch 2 outputs 120 Hz only at
+      // 1080p/1440p: with the console's TV setting on 1440p that is native 1440p120, on Automatic
+      // the system picks 1080p120 and VI scales our 1440p down (supersampled). "Can do 1440p" =
+      // the system reported >= 1440 docked this session, or buffer max level >= 2 (assumed).
+      // Handheld is always 1080p. Menu fps changes are picked up by the 1 s re-check above.
+      constexpr int kHighFpsH = 1440;
+      if (opmode == 1 && size.h > m_max_docked_h) {
+        m_max_docked_h = size.h;
+      }
+      const bool can_1440 = m_max_docked_h >= kHighFpsH || dkdev::display_buffer_max_level() >= 2;
+      if (opmode == 1 && effective_target_fps() > 61 && can_1440 &&
+          size.h != kHighFpsH) {
+        size = {kHighFpsH * 16 / 9, kHighFpsH};
+      }
+      if (mode_changed || size.w != dkdev::fb_width() || size.h != dkdev::fb_height()) {
+        switch_run_logf("[dk] %s -> %s, target %dx%d", mode_changed ? "operation mode" : "docked resolution",
+                        opmode == 1 ? "docked" : "handheld", size.w, size.h);
+        if (dkdev::resize(size.w, size.h)) {
+          // dkgl records this frame's lists BEFORE present_frame() hands it the size, so tell
+          // it now (run 11: Jak 2 BlitDisplays used the old 4K size one frame -> GPU fault).
+          dkgl::set_frame_size(size.w, size.h);
+          switch_platform::set_created_window_size(size.w, size.h);
+          m_display_manager->set_native_window(size.w, size.h);
+          m_swap_interval = ~0u;  // re-apply vsync / 120 Hz request on the new swapchain
+        }
+      }
+    }
+  }
+#endif
 
   if (SplashScreen && DiskBoot && !m_splash_done) {
     init_splash();
@@ -1182,9 +1247,25 @@ void DkDisplay::render() {
       Gfx::g_global_settings.target_fps <= 35) {
     want = 2;
   }
+#if defined(__SWITCH2__)
+  // Switch 2 (AI-assisted): a target above 60 (Jak 1 100, Jak 2 120) presents through the
+  // 120 Hz display mode where the display allows it. Encoded as 1000 + fps so the change
+  // test below re-applies it when the target changes.
+  if (Gfx::g_global_settings.vsync && effective_target_fps() > 61) {
+    want = 1000 + (unsigned)(effective_target_fps() + 0.5f);
+  }
+#endif
+  // Switch 2: refresh the display-capability cache (dock/undock changes it) once a second.
+  if (m_frames_since_caps++ % 60 == 0) {
+    dkdev::poll_display_caps();
+  }
   if (want != m_swap_interval) {
     m_swap_interval = want;
-    dkdev::set_swap_interval(want);
+    if (want > 1000) {
+      dkdev::set_frame_rate_above_60(want - 1000);
+    } else {
+      dkdev::set_swap_interval(want);  // also withdraws a 120 Hz request
+    }
     switch_run_logf("[dk] swap interval %u (vsync=%d target_fps=%.0f)", want,
                     (int)Gfx::g_global_settings.vsync, Gfx::g_global_settings.target_fps);
   }
@@ -1368,10 +1449,11 @@ void DkDisplay::render() {
     const double n = (double)m_st.frames;
     const dkdev::HeapInfo h = dkdev::heap_info();
     switch_run_logf("[dk] %.1f fps | frame %.2f (max %.1f) ms | wait %.2f record %.3f submit %.3f "
-                    "| chains %d/%d | pools %llu KB | heap free %llu MB",
+                    "| chains %d/%d | pools %llu KB | heap free %llu MB | display %u Hz",
                     n / m_report.getSeconds(), m_st.total / n, m_st.max_total, m_st.wait / n,
                     m_st.record / n, m_st.submit / n, m_st.chains, m_st.frames,
-                    dkdev::pool_bytes() / 1024, h.total_free() >> 20);
+                    dkdev::pool_bytes() / 1024, h.total_free() >> 20,
+                    dkdev::display_refresh_hz());
     {
       // T83: where the frame time goes. chainwait/ee = waiting for the game (GOAL) thread's
       // chain, gpu = slice fence,
@@ -1536,7 +1618,8 @@ std::shared_ptr<GfxDisplay> dk_make_display(int /*width*/,
                                             GfxGlobalSettings& /*settings*/,
                                             GameVersion /*version*/,
                                             bool is_main) {
-  // Same sizing rule as the GL path (FIX 73c): decided once, from the operation mode.
+  // Same sizing rule as the GL path (FIX 73c): from the operation mode at launch. Switch 2
+  // then follows dock/undock live (DkDisplay::render -> dkdev::resize).
   const auto size = switch_platform::get_display_size_for_operation_mode();
   if (!dkdev::init(size.w, size.h)) {
     return nullptr;  // Gfx::Init falls back to OpenGL

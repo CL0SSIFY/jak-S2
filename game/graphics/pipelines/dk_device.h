@@ -39,7 +39,32 @@ bool init(int fb_width, int fb_height);
 bool is_up();
 void shutdown();
 
+//! Switch 2 dock/undock (AI-assisted): rebuild the swapchain, its images, the depth buffer and
+//! the S2 flip image at w x h. Render thread, between frames only (waits for the GPU to go idle).
+//! The swap interval must be applied again afterwards. False = renderer is down.
+bool resize(int w, int h);
+//! Current swapchain size (changes on resize()).
+int fb_width();
+int fb_height();
+
 void set_swap_interval(unsigned interval);
+
+//! Switch 2 (AI-assisted): present at `fps` (> 60) where the display runs at 120 Hz
+//! (nwindowSetFrameRates: min(fps,120) at 120 Hz, 60 at 60 Hz, VRR allowed; the window asks
+//! VI2 for 120 Hz itself). 120 divides the refresh; 100 paces exactly only with VRR, else on
+//! average. set_swap_interval() withdraws the request. No-op returning false on Switch 1.
+bool set_frame_rate_above_60(unsigned fps);
+//! Switch 2: the display's current nominal refresh rate (60/120), 0 if unknown / Switch 1.
+unsigned display_refresh_hz();
+//! Switch 2: the highest refresh the display offers (120 if VI2 lists 120 Hz, else 60);
+//! 0 on Switch 1. Cached (any thread). Backs pc-get-active-display-refresh-rate (fps menus).
+unsigned display_max_refresh_hz();
+//! Switch 2: re-read the display's refresh capabilities into the display_max_refresh_hz()
+//! cache. Render thread only (VI2 queries), about once a second. No-op on Switch 1.
+void poll_display_caps();
+//! Switch 2: last vi2QueryDisplayBufferMaxResolution level (0..3, -1 unknown / Switch 1).
+//! Assumed: 2 = 1440p-capable (verify against hardware logs).
+int display_buffer_max_level();
 
 //! Upload the boot splash (RGBA8, row-major, top row first). Copies the pixels.
 bool upload_splash(const unsigned char* rgba, int width, int height);
