@@ -141,3 +141,4 @@ hw-logs/
 # playwright MCP session artifacts (screenshots/console logs)
 /.playwright-mcp/
 build-switch2-package/
+build-switch2-release/
