@@ -423,6 +423,13 @@
 (defmethod update-video-hacks ((obj pc-settings-jak2))
   "update the graphics hacks used for the progress menu. ugh."
 
+  ;; Switch port (AI-assisted): the console output is always 16:9 (720p handheld /
+  ;; 1080p docked). A jak2 save created on PS2/PC can carry a 4:3 aspect-ratio game
+  ;; setting, and cam-update / main / blit-displays read user-current directly --
+  ;; force both the current and default game setting every frame.
+  (when (= (pc-get-os) 'switch)
+    (set! (-> *setting-control* user-current aspect-ratio) 'aspect16x9)
+    (set! (-> *setting-control* user-default aspect-ratio) 'aspect16x9))
   (set! (-> (get-video-params) relative-x-scale) (-> obj aspect-ratio-reciprocal))
   (set! (-> (get-video-params) relative-x-scale-reciprical) (-> obj aspect-ratio-scale))
   )
@@ -832,7 +839,12 @@
   (format file "  (cheats-purchased #x~x)~%" (-> obj cheats-purchased))
   (format file "  (cheats-unlocked #x~x)~%" (-> obj cheats-unlocked))
   (format file "  (memcard-subtitles? ~A)~%" (-> obj memcard-subtitles?))
-  (format file "  (subtitle-speaker ~A)~%" (-> obj subtitle-speaker?))
+  ;; FIX 130 (Switch): subtitle-speaker was written here a SECOND time, right
+  ;; after the shared pc-settings handle-output-settings (pckernel-common.gc,
+  ;; called at the top of this method) had already written it -- every saved
+  ;; jak2 pc-settings.gc contained two identical (subtitle-speaker ...) lines.
+  ;; The parser reads both into the same field, so this was harmless, but it
+  ;; is dead duplication: the shared writer is the single source for it now.
 
   (format file "  (music-unlocked")
   (dotimes (i (/ (align64 (-> obj music-unlocked length)) 64))

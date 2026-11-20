@@ -17,7 +17,7 @@ void switch_run_logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)))
 namespace dksprite {
 namespace {
 
-constexpr uint32_t kTexImages = 2048;  // dktexgpu descriptor slots
+constexpr uint32_t kTexImages = 4096;  // FIX 119: matches dkdev kMaxTexImages (store slots, dktexgpu descriptor slots)
 
 // GL Sprite3::opengl_setup_normal: SpriteVertex3D (64 B). xyz_sx/quat_sy/rgba floats,
 // flags_matrix u16x2 and info u16x4 through glVertexAttribIPointer.
@@ -117,9 +117,10 @@ void record_world(int fb_w, int fb_h) {
   s_frames++;
   if (s_frames == 1 || s_frames % 600 == 0) {
     switch_run_logf("[dk] sprite frame %llu: sprites=%u draws=%u/%u no_tex=%u dropped=%u "
-                    "misses=%u early_z=%u",
+                    "misses=%u early_z=%u mode3=%u/%llu",
                     (unsigned long long)s_frames, f.sprites, draws, (unsigned)f.draws.size(),
-                    f.no_tex, f.dropped, s_misses, s_early_draws);
+                    f.no_tex, f.dropped, s_misses, s_early_draws, f.mode3,
+                    (unsigned long long)mode3_total());
   }
 }
 

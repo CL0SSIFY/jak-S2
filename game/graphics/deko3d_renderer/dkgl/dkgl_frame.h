@@ -61,6 +61,18 @@ bool record_bucket(int bucket);
 // recorded after the last world pass so it covers the HUD too.
 void set_pmode_alp(float alp);
 bool record_blackout();
+// FIX 138 (AI-assisted): the BlitDisplays end-of-frame effects (0x11 copy-back restore,
+// 0x13 zoom blur, 0x15 slow-time) captured into their own list at capture_end -- GL runs
+// do_copy_back after every bucket, before the fade. Call after the LAST record_bucket /
+// record_glow and before record_blackout. A/B flag: gk_dkgl_copyback.txt (absent = the
+// pendings are never consumed, the exact pre-FIX-138 behavior).
+bool record_copy_back();
+// J7 (AI-assisted): ONE slot-fence signal per frame (call from the world recorder after
+// its last record_* call) instead of one per bucket -- a signalFence ctrl command both
+// splits the frame stream into an extra host-gpfifo entry and makes the queue emit a
+// syncpt/semaphore burst; per bucket that flooded the 0x800-entry kernel gpfifo ring
+// (0xd5c kickoff failures on heavy jak3 frames).
+void record_frame_fence();
 // T125 (AI-assisted): the UNCHANGED GL TextureAnimator (jak2 skull gems etc.) through dkgl.
 // Dispatched from the SpriteDk tex-bucket walk at PC_PORT imm-12, inside
 // capture_begin/capture_end; begin/end bracket one handle_texture_anim_data call (its GL

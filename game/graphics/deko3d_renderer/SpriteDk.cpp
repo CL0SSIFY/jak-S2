@@ -11,6 +11,7 @@
 
 #include "common/dma/dma_chain_read.h"
 #include "common/dma/gs.h"
+#include "common/versions/versions.h"  // J3 (jak3 bringup): set_game corner-order pick
 
 #include "game/graphics/deko3d_renderer/TFragmentDk.h"
 #include "game/graphics/deko3d_renderer/dk_buffer_pool.h"
@@ -43,11 +44,14 @@ DrawMode s_default_mode;
 DrawMode s_mode;
 uint32_t s_tbp = 0;
 LookupFn s_lookup = nullptr;
+bool s_logged_mode3 = false;  // FIX 142 probe: first rendermode-3 sprite dump is one-shot
+u64 s_mode3_total = 0;        // FIX 142 probe: cumulative rendermode-3 sprites since boot
 float s_near_fade_end = 0.f;  // #17: 0 = off (GL behaviour)
 AnimFn s_anim = nullptr;      // T125: PC_PORT imm-12 -> texture animator
 GlowFn s_glow = nullptr;      // T126: jak2 glow section -> GL GlowRenderer via dkgl
 DistortFn s_distort = nullptr;  // T127: jak2 distort section -> GL distorter via dkgl
 bool s_jak2 = false;          // §7.2 particles: walking GL Sprite3::render_jak2's layout
+bool s_jak3 = false;          // J3 (jak3): flag&0x30 corner order (GL Sprite3 render_2d)
 
 void init_default_mode() {
   s_default_mode = DrawMode();
@@ -122,6 +126,30 @@ void do_block(uint16_t mode, uint32_t count, const SpriteVecData2d* vec, const A
       s_mode.set_clamp_t_enable(ag.clamp_data & 0b100);
     }
     mode_from_alpha(ag.alpha_data, s_mode);
+    // FIX 142 probe (AI-assisted): the PeaceMaker/Vulcan L2 electric ray (draw-beam,
+    // gun-util.gc) draws as 3D sparticles = rendermode 3. Count them and dump the first
+    // one -- placed AFTER the adgif state is applied so the mode fields are this
+    // sprite's, not the previous one's. The next HW run shows whether beam data reaches
+    // SpriteDk and with what texture/state (the 2026-11-20 run had no per-mode view).
+    if (mode == 3) {
+      s_stats.count_3d++;
+      s_mode3_total++;
+      if (!s_logged_mode3) {
+        s_logged_mode3 = true;
+        SpriteVecData2d vdp = vec[i];
+        switch_run_logf(
+            "[dk] sprite mode3 first: count %u tbp %u tex %u pos %.2f %.2f %.2f sx %.3f "
+            "quat %.3f %.3f %.3f sy %.3f rgba %d %d %d %d flag 0x%x matrix %d "
+            "mode 0x%08x dwrite %d zt %d ab %d aref %d clamp %d%d",
+            count, s_tbp, s_lookup ? s_lookup(s_tbp) : 0, vdp.xyz_sx.x(), vdp.xyz_sx.y(),
+            vdp.xyz_sx.z(), vdp.xyz_sx.w(), vdp.flag_rot_sy.x(), vdp.flag_rot_sy.y(),
+            vdp.flag_rot_sy.z(), vdp.flag_rot_sy.w(), (int)vdp.rgba.x() & 0xff,
+            (int)vdp.rgba.y() & 0xff, (int)vdp.rgba.z() & 0xff, (int)vdp.rgba.w() & 0xff,
+            vdp.flag(), vdp.matrix(), s_mode.as_int(), (int)s_mode.get_depth_write_enable(),
+            (int)s_mode.get_zt_enable(), (int)s_mode.get_ab_enable(), s_mode.get_aref(),
+            (int)s_mode.get_clamp_s_enable(), (int)s_mode.get_clamp_t_enable());
+      }
+    }
 
     if (s_verts.size() / 4 >= kMaxSprites) {
       s_stats.capped++;
@@ -155,8 +183,27 @@ void do_block(uint16_t mode, uint32_t count, const SpriteVecData2d* vec, const A
     v.info[3] = mode;
     // GL corner order 0, 1, 3, 2 (PC swaps the last two for the strip).
     static const uint16_t kCorner[4] = {0, 1, 3, 2};
+    // J3 (AI-assisted, jak3): GL Sprite3 render_2d re-maps the corner order from the
+    // sprite flag bits 0x30 ("note that PC swaps the last two vertices", Sprite3.cpp).
+    // 0x10 is the default 0,1,3,2; 0x20 -> 3,2,0,1; 0x30 -> 2,3,1,0 (GL's "// 2, 3, 0, 1"
+    // comment does not match its own code -- port the code, not the comment).
+    static const uint16_t kCornerJak3Flag20[4] = {3, 2, 0, 1};
+    static const uint16_t kCornerJak3Flag30[4] = {2, 3, 1, 0};
+    const uint16_t* corner = kCorner;
+    if (s_jak3) {
+      switch (vd.flag() & 0x30) {
+        case 0x20:
+          corner = kCornerJak3Flag20;
+          break;
+        case 0x30:
+          corner = kCornerJak3Flag30;
+          break;
+        default:
+          break;  // 0x00 / 0x10: the default order
+      }
+    }
     for (int k = 0; k < 4; k++) {
-      v.info[2] = kCorner[k];
+      v.info[2] = corner[k];
       s_verts.push_back(v);
     }
   }
@@ -424,6 +471,13 @@ uint64_t frag_params(Slot* s, float amin, float amax) {
 
 }  // namespace
 
+// J3 (AI-assisted, jak3 bringup): the one jak3-specific sprite behaviour -- the flag&0x30
+// corner order (do_block). Everything else (walk list, sprite bucket, frame data, glow /
+// distort sections) is a capture_chain parameter or shared with jak2's layout.
+void set_game(GameVersion v) {
+  s_jak3 = v == GameVersion::Jak3;
+}
+
 void set_near_fade(float screen_frac_end) {
   s_near_fade_end = screen_frac_end > 0.f ? screen_frac_end : 0.f;
 }
@@ -530,6 +584,9 @@ const SpriteVertParams& captured_params() {
 const FrameDraws& frame_draws() {
   return s_frame;
 }
+u64 mode3_total() {
+  return s_mode3_total;  // FIX 142 probe: cumulative rendermode-3 sprites since boot
+}
 
 void build_frame() {
   s_frame = FrameDraws();
@@ -537,6 +594,7 @@ void build_frame() {
     return;
   }
   s_frame.sprites = (uint32_t)(s_verts.size() / 4);
+  s_frame.mode3 = s_stats.count_3d;  // FIX 142 probe
   s_build++;
   const uint32_t vbytes = (uint32_t)(s_verts.size() * sizeof(Vertex));
   const uint32_t ibytes = (uint32_t)(s_idx.size() * 4);

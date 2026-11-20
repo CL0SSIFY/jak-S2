@@ -163,6 +163,12 @@ struct GpuTexture {
   // for these textures, the pool can assume that we are never a placeholder.
   bool is_common = false;
 
+  // FIX 124 (AI-assisted): frame of the last draw (0 = never drawn). Stamped
+  // by the render thread on every tbp lookup (lookup/lookup_mt4hh) and by the
+  // dkgl bind seam for ids bound without a lookup (note_draw_id); read by
+  // unload_texture_if_idle so a page still being drawn defers its unload.
+  u64 last_draw_frame = 0;
+
   // the size of our data, in bytes
   u32 data_size() const { return 4 * w * h; }
 
@@ -309,6 +315,80 @@ class TexturePool {
   // Switch a dkgl pseudo id becomes its dktexgpu id (T105 seam), as give_texture does.
   static u64 pool_id(GLuint gl_texture);
 
+  // ---- FIX 124 (AI-assisted): draw-stamp eviction guard (PS2 semantics) ------
+  // The PS2 never evicted a page a running level was still drawing -- level
+  // streaming only evicted far levels and the EE re-uploaded whatever it
+  // needed. The PC pool matches by combo id instead, so an adjacent level
+  // sharing a page could unload it while the active level still drew it
+  // (black walls / white-box Jak after area transitions on Switch).
+  //  - tick_frame() advances the draw-stamp clock (render thread, once per
+  //    frame, before the frame's lookups).
+  //  - note_draw_id() stamps ids bound through the dkgl seam (merc/Generic2
+  //    bind lev->textures ids directly; no tbp lookup happens for those).
+  //  - unload_texture_if_idle() = unload_texture, except a page drawn within
+  //    m_defer_frames frames keeps its GPU id: the unload is queued and
+  //    retried by retry_deferred_unloads (Loader::update, pool mutex held),
+  //    which hands freed ids back for the usual paced delete. Returns true
+  //    when the id was released now (caller queues the delete), false while
+  //    the unload is deferred.
+  //  - defer_frames() == 0 (desktop, or gk_dkgl_nopooldefer.txt on Switch) is
+  //    the old behavior exactly.
+  //
+  // ---- FIX 125 (AI-assisted): idle window tuning --------------------------------
+  // Hardware logs (gk_run_log, Nov 19) showed the 120-frame (2 s) window was
+  // too short: pages deferred at a transition released once idle, then the
+  // game drew them again ~35 s later ([sprtex] MISS tbp=930 pc=1021/9 at 85 s
+  // after release at 48.7 s) -- the black walls came back. kPoolDeferFrames
+  // holds every page touched in the last minute instead. Loader::update drops
+  // the window to kPoolDeferFramesPressure while the loader / dk texture heap
+  // is under pressure, so a tight heap still reclaims quickly.
+  void tick_frame() { ++m_draw_frame; }
+  void set_defer_frames(u32 frames) { m_defer_frames = frames; }
+  u32 defer_frames() const { return m_defer_frames; }
+
+  // FIX 125: ~60 s idle at 60 fps (Switch default), pressure fallback ~2 s.
+  static constexpr u32 kPoolDeferFrames = 3600;
+  static constexpr u32 kPoolDeferFramesPressure = 120;
+
+  // ---- FIX 131 (AI-assisted): slot-linked protection (PS2 VRAM semantics) ----
+  // Root cause of the Switch black walls (gk_run_log jak2-nozb1 2026-11-18):
+  // purge_retired_levels / eviction unloads a retired level's pool textures
+  // while GOAL still draws the tbps linked to them. unload_texture flips the
+  // entry back to placeholder WITHOUT unlinking its slots, so every later
+  // draw misses forever (dk_sprite_lookup -> SpriteDk skips the batch ->
+  // black). Draw stamps (FIX 124) cannot protect those pages: nothing draws
+  // during a blackout, so the age check expires exactly when the purge fires
+  // at blackout-exit, and the game re-draws the tbp for minutes afterwards
+  // (measured 82-219 s black windows; s16 gungame course, s18 boot purge).
+  // On PS2 this cannot happen: VRAM at a linked address stays valid until
+  // the EE overwrites it -- a later handle_upload_now re-points the slot to
+  // another entry and remove_slot drops it from this one. FIX 131 restores
+  // that rule: an unload that would remove the LAST GPU copy of an entry
+  // that still has linked slots (tbp or mt4hh) is held for the slot-guard
+  // window instead of the draw-stamp window, so the entry keeps its id and
+  // its slots and draws keep hitting. Memory stays bounded the same way the
+  // PS2's was: the next level's upload-now re-points the shared 4 MB of
+  // tpage addresses, dropping the old entries' links; and under real memory
+  // pressure Loader::update (FIX 125) drops the guard to
+  // kSlotGuardFramesPressure so a tight heap still reclaims idle pages.
+  // Copies that are not the last one unload exactly as before (another
+  // level still holds the data, the entry can never go placeholder).
+  // defer_frames() == 0 (desktop / gk_dkgl_nopooldefer.txt) bypasses this
+  // exactly like FIX 124.
+  void set_slot_guard_frames(u32 frames) { m_slot_guard_frames = frames; }
+  u32 slot_guard_frames() const { return m_slot_guard_frames; }
+
+  // FIX 131: hold linked pages as long as they stay linked (PS2 semantics);
+  // pressure fallback = ~60 s idle at 60 fps -- NOT the 120-frame FIX 125
+  // window, which the nozb1 log proved is what let the gungame purge kill
+  // course tpages GOAL had uploaded 0.9 s earlier.
+  static constexpr u32 kSlotGuardFrames = 0xFFFFFFFFu;
+  static constexpr u32 kSlotGuardFramesPressure = 3600;
+
+  void note_draw_id(u64 gpu_id);
+  bool unload_texture_if_idle(PcTextureId tex_id, u64 gpu_id);
+  size_t retry_deferred_unloads(std::vector<u64>& out_released);
+
   /*!
    * Look up an OpenGL texture by vram address. Return std::nullopt if the game hasn't loaded
    * anything to this address.
@@ -330,6 +410,10 @@ class TexturePool {
           ASSERT(fnd);
         }
       }
+      // FIX 124 (AI-assisted): draw stamp. Lockless u64 store from the render
+      // thread -- the unloads that read it (Loader::update) run on the same
+      // thread, so there is no cross-thread race.
+      t.source->last_draw_frame = m_draw_frame;
       return t.gpu_texture;
     } else {
       return {};
@@ -384,6 +468,28 @@ class TexturePool {
 
   u32 m_next_pc_texture_to_allocate = 0;
   u32 m_tpage_dir_size = 0;
+
+  // FIX 124 (AI-assisted): draw-stamp clock, defer window, and the deferred
+  // unload queue. m_draw_frame and every stamp are render-thread-only (the
+  // lookups/binds that write stamps and the Loader::update that reads them
+  // run on the same thread), so no locking beyond the pool mutex the unload
+  // paths already hold.
+  u64 m_draw_frame = 0;
+  u32 m_defer_frames = 0;
+  // FIX 131 (AI-assisted): slot-linked guard window (see the header block).
+  // Render-thread-only like m_defer_frames (written by pool creation and
+  // Loader::update, read by the unload paths on the same thread).
+  u32 m_slot_guard_frames = kSlotGuardFrames;
+  // Per-id draw stamps for ids bound without a tbp lookup (dkgl bind seam).
+  // Indexed by dktexgpu store id; sized to the store's 4096 slots
+  // (kMaxTexImages, FIX 119). Ids outside the array (if any) simply don't
+  // defer -- they are always treated as idle.
+  std::array<u64, 4096> m_id_draw_stamps = {};
+  struct DeferredUnload {
+    PcTextureId tex_id;
+    u64 gpu_id;
+  };
+  std::vector<DeferredUnload> m_deferred_unloads;
 
   std::mutex m_mutex;
 };

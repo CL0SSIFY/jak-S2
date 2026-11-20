@@ -1695,12 +1695,27 @@ const std::string* Loader::pick_eviction_victim() {
  * the caller is responsible for removing the LevelData itself.
  */
 void Loader::unload_level_gpu_objects(LevelData& lev, TexturePool& tex_pool) {
+  // FIX 124 (AI-assisted): pool entries drawn within the pool's defer window
+  // keep their GPU id: unload_texture_if_idle queues the unload for retry
+  // (Loader::update) instead of releasing the id now (PS2 semantics -- the
+  // original never evicted pages a running level still drew; see the
+  // TexturePool.h FIX 124 block). Ids released now join the garbage queue
+  // below exactly as before; deferred ids are queued by
+  // retry_deferred_unloads when they finally unload, never before, so no
+  // name is deleted while it is still drawn. Desktop (defer 0): identical to
+  // the old code.
+  std::vector<GLuint> freed_now;
   {
     std::unique_lock<std::mutex> lk(tex_pool.mutex());
     for (size_t i = 0; i < lev.textures.size() && i < lev.level->textures.size(); i++) {
       const auto& tex = lev.level->textures[i];
       if (tex.load_to_pool) {
-        tex_pool.unload_texture(PcTextureId::from_combo_id(tex.combo_id), lev.textures[i]);
+        if (tex_pool.unload_texture_if_idle(PcTextureId::from_combo_id(tex.combo_id),
+                                            lev.textures[i])) {
+          freed_now.push_back(lev.textures[i]);
+        }
+      } else {
+        freed_now.push_back(lev.textures[i]);
       }
     }
   }
@@ -1709,7 +1724,7 @@ void Loader::unload_level_gpu_objects(LevelData& lev, TexturePool& tex_pool) {
   // lev.textures more than once. Queue each name for deletion exactly once - a
   // second glDeleteTextures could hit a recycled name owned by a live level.
   std::unordered_set<GLuint> queued;
-  for (auto tex : lev.textures) {
+  for (auto tex : freed_now) {
     if (!queued.insert(tex).second) {
       continue;
     }
@@ -1929,6 +1944,83 @@ void Loader::purge_retired_levels(TexturePool& tex_pool, bool immediate) {
 void Loader::update(TexturePool& texture_pool) {
   Timer loader_timer;
   install_buffer_reclaim(texture_pool);
+
+  // FIX 124 (AI-assisted): finish the pool unload deferrals whose pages have
+  // gone idle (see the TexturePool.h FIX 124 block). Freed ids join the
+  // garbage queue so the existing paced delete handles them; pages the game
+  // still draws stay loaded. Desktop / kill-switch: defer_frames() is 0 and
+  // nothing was ever queued -- this is skipped.
+#ifdef __SWITCH__
+  // FIX 125 (AI-assisted): idle-window pressure fallback. The normal window is
+  // TexturePool::kPoolDeferFrames (~60 s), set at pool creation. While the
+  // loader is under pressure or the dk texture heap has failed allocations,
+  // shrink it to kPoolDeferFramesPressure so the pool gives memory back in
+  // seconds instead of a minute. Only the render thread writes the window
+  // (this function and dk pool creation), so the plain store is safe.
+  {
+    static bool s_fix125_pressure = false;
+    // FIX 133 (AI-assisted): split the pressure signals. The probe-flood HW log
+    // (hw-logs/jak2-probe-flood-20261118) showed the FIX 125 fallback firing on
+    // buffer-pool dryness alone: loader_under_pressure() is the GEOMETRY staging
+    // pool (< 16 MB, routine during a level stream -- the lwidea upload at
+    // t=166 s), while the texture store never failed ([dk] "tex ... fail=0" the
+    // whole session). That false positive dropped the FIX 131 slot guard to 3600
+    // frames, and the t=168.9 s retry then unloaded page 853 (ruins, still
+    // linked, draw-idle > 60 s) with no re-give ever following -- black walls on
+    // return. The slot guard now yields ONLY when the texture heap itself is
+    // failing: failed_allocs() is monotonic, so compare against the last-seen
+    // count (a sustained-full store keeps failing retries -> stays pressured;
+    // one transient failure yields for a single update). Buffer-pool pressure
+    // keeps governing only the FIX 125 draw-stamp defer window, which cannot
+    // blacken a linked page on its own.
+    static bool s_fix133_guard_pressure = false;
+    static int s_fix133_tex_fails_seen = -1;
+    const int tex_fails_now = dktexgpu::failed_allocs();
+    const bool tex_heap_pressure =
+        s_fix133_tex_fails_seen >= 0 && tex_fails_now > s_fix133_tex_fails_seen;
+    s_fix133_tex_fails_seen = tex_fails_now;
+    const bool tex_pressure = loader_under_pressure() || tex_heap_pressure;
+    if (tex_pressure != s_fix125_pressure) {
+      s_fix125_pressure = tex_pressure;
+      switch_run_logf("[loader] FIX125 pressure: pool defer window %s",
+                      tex_pressure ? "3600 -> 120 frames" : "back to 3600 frames");
+      texture_pool.set_defer_frames(tex_pressure ? TexturePool::kPoolDeferFramesPressure
+                                                  : TexturePool::kPoolDeferFrames);
+    }
+    // FIX 131 (AI-assisted): keep the slot-linked guard held-while-linked
+    // (PS2 semantics) except under genuine TEXTURE-heap pressure, where
+    // kSlotGuardFramesPressure (~60 s idle) is the last resort -- never the
+    // default, and never a side effect of geometry-buffer streaming.
+    if (tex_heap_pressure != s_fix133_guard_pressure) {
+      s_fix133_guard_pressure = tex_heap_pressure;
+      switch_run_logf("[loader] FIX131 slot guard: %s",
+                      tex_heap_pressure ? "held-while-linked -> 3600 frames (texture heap failing)"
+                                        : "back to held-while-linked");
+      texture_pool.set_slot_guard_frames(tex_heap_pressure
+                                              ? TexturePool::kSlotGuardFramesPressure
+                                              : TexturePool::kSlotGuardFrames);
+    }
+  }
+#endif
+  if (texture_pool.defer_frames() > 0) {
+    std::vector<u64> released;
+    size_t outstanding;
+    {
+      std::unique_lock<std::mutex> lk(texture_pool.mutex());
+      outstanding = texture_pool.retry_deferred_unloads(released);
+    }
+    for (u64 id : released) {
+      m_garbage_textures.push_back((GLuint)id);
+    }
+    if (!released.empty() || outstanding > 0) {
+      static u32 s_fix124_logged = 0;
+      if (s_fix124_logged < 40 || (s_fix124_logged % 600) == 0) {
+        fmt::print("[loader] FIX124 pool defer: freed {} tex, {} still held\n",
+                   released.size(), outstanding);
+      }
+      s_fix124_logged++;
+    }
+  }
 
 #ifdef __SWITCH__
   // FIX 36 Task 3 (AI-assisted): retune the loader budget from the measured

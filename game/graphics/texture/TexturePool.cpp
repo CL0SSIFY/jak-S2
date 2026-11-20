@@ -36,6 +36,33 @@
 void switch_run_logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 #endif
 
+#if defined(__SWITCH__)
+namespace {
+// FIX 123 (AI-assisted): trace the four still-black tbp pages end to end.
+// 998 hiphog-sprite, 2405 gungame-sprite, 1021 ctysluma-sprite, 1325 ctyport-sprite
+// (combo ids from out/jak2/fr3; all verified load_to_pool=1 there). [pool] link =
+// handle_upload_now (runtime tpage id + runtime tex index), [pool] give = the
+// loader filling that PcTextureId, [pool] placeholder-new = a link before the
+// give, [pool] unload = the entry going placeholder again.
+bool tex_probe_page(u32 page) {
+  // FIX 132 (AI-assisted): probe retired -- it was the hardware perf killer.
+  // The probe pages are hot: 1021/853/2929 link every frame, so [pool] link
+  // logging produced 2.06M lines / a 91 MB gk_run_log in one short session
+  // (gk_run_log jak2-probe-flood 2026-11-18, archived under hw-logs/), and the
+  // render-thread snprintf + mutex + SD-card flushes alone dropped the game to
+  // an abysmal framerate while gpu top stayed healthy (b5 1.1-2.8 ms) -- the
+  // probes, not the render work, were the cost. The black-wall root cause they
+  // investigated is fixed by the FIX 131 slot-guard, and the diagnostic data is
+  // in the archived log, so there is nothing left to trace. Keep the helper so
+  // the five call sites stay intact; it now never logs. To re-probe a page,
+  // add it back here temporarily and rebuild -- never leave hot pages in this
+  // list in a deploy build.
+  (void)page;
+  return false;
+}
+}  // namespace
+#endif
+
 namespace {
 const char empty_string[] = "";
 const char* goal_string(u32 ptr, const u8* memory_base) {
@@ -101,6 +128,16 @@ u64 upload_to_gpu(const u8* data, u16 w, u16 h) {
 }
 
 GpuTexture* TexturePool::give_texture(const TextureInput& in) {
+#if defined(__SWITCH__)
+  // FIX 133 (AI-assisted): give/unload/placeholder-new/FIX124-done are rare,
+  // event-driven lines (bounded by level streams), so they log unconditionally
+  // -- only the per-frame [pool] link probes flooded the 2026-11-18 session
+  // (2.06M lines / 91 MB), and those stay behind the retired tex_probe_page.
+  // This keeps give/unload pairs auditable on hardware without re-arming any
+  // hot probe page.
+  switch_run_logf("[pool] give %u/%u %ux%u common=%d %s/%s", in.id.page, in.id.tex, in.w, in.h,
+                  (int)in.common, in.debug_page_name.c_str(), in.debug_name.c_str());
+#endif
 #if defined(__SWITCH__)
   // T105 (AI-assisted): dkgl seam. A TextureInput can carry a dkgl-created texture id
   // (kTexIdBase | n, e.g. the ocean's FramebufferTexturePair result). Resolve it to the
@@ -170,6 +207,24 @@ void TexturePool::move_existing_to_vram(GpuTexture* tex, u32 slot_addr) {
     slot.source = tex;
     slot.gpu_texture = tex->gpu_textures.front().gl;
   }
+#if defined(__SWITCH__)
+  // FIX 143 probe (AI-assisted): VRAM slot 4032 is the pause-menu/HUD map page sample
+  // (ProgressRenderer's minimap FBO publish). GOAL's own texture loads also land there
+  // (the 2026-11-20 run displaced it with level-default-sprite/lasersmoke-31), and the
+  // map page only works if the pool points back at PC-MAP when the menu draws. Log
+  // every SOURCE CHANGE for this slot so the publish/displace timeline is readable in
+  // one HW run (event-driven, capped like the FIX 133 give/unload lines).
+  if (slot_addr == 4032) {
+    static GpuTexture* s_last_4032 = nullptr;
+    static u32 s_4032_lines = 0;
+    if (slot.source != s_last_4032 && s_4032_lines < 400) {
+      s_last_4032 = slot.source;
+      s_4032_lines++;
+      switch_run_logf("[pool] slot 4032 <- pc %u/%u %ux%u", (unsigned)tex->tex_id.page,
+                      (unsigned)tex->tex_id.tex, tex->w, tex->h);
+    }
+  }
+#endif
 }
 
 u64 TexturePool::pool_id(GLuint gl_texture) {
@@ -218,6 +273,13 @@ void TexturePool::refresh_links(GpuTexture& texture) {
 }
 
 void TexturePool::unload_texture(PcTextureId tex_id, u64 gpu_id) {
+#if defined(__SWITCH__)
+  // FIX 123/133 (AI-assisted): unloading flips the entry back to placeholder;
+  // a tbp still drawn after this is black forever (no give follows a
+  // same-level unload). Rare event -- logs unconditionally (see the
+  // give-site FIX 133 note).
+  switch_run_logf("[pool] unload %u/%u", tex_id.page, tex_id.tex);
+#endif
   auto* tex = m_loaded_textures.lookup_existing(tex_id);
   ASSERT(tex);
   // if (tex->is_common) {
@@ -303,6 +365,14 @@ void TexturePool::handle_upload_now(const u8* tpage,
       for (int mip_idx = 0; mip_idx < tex.num_mips; mip_idx++) {
         if (has_segment[tex.segment_of_mip(mip_idx)]) {
           PcTextureId current_id(texture_page.id, tex_idx);
+#if defined(__SWITCH__)
+          if (tex_probe_page(current_id.page)) {
+            // FIX 123: the runtime half of the pair. If page/tex here differ from
+            // the fr3 combo ids, the later give can never fill this entry.
+            switch_run_logf("[pool] link tbp=%u -> pc %u/%u", tex.dest[mip_idx], current_id.page,
+                            current_id.tex);
+          }
+#endif
           if (!m_id_to_name.lookup_existing(current_id)) {
             auto name = std::string(goal_string(texture_page.name_ptr, memory_base)) +
                         goal_string(tex.name_ptr, memory_base);
@@ -342,6 +412,16 @@ void TexturePool::relocate(u32 destination, u32 source, u32 format) {
     m_mt4hh_textures.back().ref.source = src;
     m_mt4hh_textures.back().ref.gpu_texture = src->gpu_textures.at(0).gl;
     src->mt4hh_slots.push_back(destination);
+#if defined(__SWITCH__)
+    // AI-assisted (DKGL_TODO row R): fmt44 font-pair registration. lookup_mt4hh returns
+    // the HL source's gl id and the glyph shape comes from that texture's alpha (HH);
+    // log which id backs the slot so the [fonttex] upload census and the [nozb1draw]
+    // draw dump can be correlated against it. relocate() only runs at page setup, so
+    // log every occurrence.
+    switch_run_logf("[mt4hh] dst=%u src=%u/%u gl=%llu", destination,
+                    (unsigned)src->tex_id.page, (unsigned)src->tex_id.tex,
+                    (unsigned long long)src->gpu_textures.at(0).gl);
+#endif
   } else {
     move_existing_to_vram(src, destination);
   }
@@ -354,6 +434,13 @@ GpuTexture* TexturePool::get_gpu_texture_for_slot(PcTextureId id, u32 slot) {
     placeholder.tex_id = id;
     placeholder.is_placeholder = true;
     placeholder.slots.push_back(slot);
+
+#if defined(__SWITCH__)
+    // FIX 123/133 (AI-assisted): a link arrived before the loader gave this
+    // PcTextureId. It is fine as long as a give follows before the page is
+    // drawn. Rare event -- logs unconditionally (see the give-site note).
+    switch_run_logf("[pool] placeholder-new %u/%u (slot=%u)", id.page, id.tex, slot);
+#endif
 
     // auto r = m_loaded_textures.insert({name, placeholder});
     m_textures[slot].gpu_texture = m_placeholder_texture_id;
@@ -371,11 +458,151 @@ std::optional<u64> TexturePool::lookup_mt4hh(u32 location) {
   for (auto& t : m_mt4hh_textures) {
     if (t.slot == location) {
       if (t.ref.source) {
+        t.ref.source->last_draw_frame = m_draw_frame;  // FIX 124: draw stamp
         return t.ref.gpu_texture;
       }
     }
   }
   return {};
+}
+
+void TexturePool::note_draw_id(u64 gpu_id) {
+  // FIX 124 (AI-assisted): stamp an id the dkgl bind seam drew with. These ids
+  // never go through lookup(tbp) -- merc/Generic2 bind lev->textures ids
+  // directly -- so without this the pool could not tell they were still in
+  // use. Benign u64 store from the render thread, same as the slot stamp in
+  // lookup().
+  if (gpu_id < m_id_draw_stamps.size()) {
+    m_id_draw_stamps[gpu_id] = m_draw_frame;
+  }
+}
+
+bool TexturePool::unload_texture_if_idle(PcTextureId tex_id, u64 gpu_id) {
+  // FIX 124 (AI-assisted): see the header block. Caller holds the pool mutex
+  // (Loader::unload_level_gpu_objects) and runs on the render thread -- the
+  // same thread that stamps draws -- so the age checks are race-free.
+  if (m_defer_frames == 0) {
+    unload_texture(tex_id, gpu_id);
+    return true;
+  }
+  auto* tex = m_loaded_textures.lookup_existing(tex_id);
+  if (!tex || tex->is_placeholder) {
+    // No live pool copy to protect (the old path's ASSERTs would have fired;
+    // practically a double unload or a never-given id). The pool does not
+    // reference this id, so telling the caller to delete it is right.
+    return true;
+  }
+  u64 age = m_draw_frame - tex->last_draw_frame;
+  if (gpu_id < m_id_draw_stamps.size()) {
+    const u64 id_age = m_draw_frame - m_id_draw_stamps[gpu_id];
+    if (id_age < age) {
+      age = id_age;
+    }
+  }
+  // FIX 131 (AI-assisted): slot-linked protection (see the TexturePool.h FIX
+  // 126 block). If removing this copy would flip a still-linked entry to
+  // placeholder -- GOAL keeps drawing its tbps / mt4hh slots -- hold the page
+  // for the slot-guard window instead of the draw-stamp window. A copy that
+  // is not the last one can never blacken anything: unload it as before.
+  const bool last_linked_copy =
+      tex->gpu_textures.size() == 1 && (!tex->slots.empty() || !tex->mt4hh_slots.empty());
+  const u32 guard = last_linked_copy ? m_slot_guard_frames : m_defer_frames;
+  if (age > guard) {
+    unload_texture(tex_id, gpu_id);
+    return true;
+  }
+  // Still drawn: keep the GPU id and retry once the page goes idle. A page can
+  // appear twice in a level's list (FIX 103 dedup) and two levels can unload
+  // the same shared page in one frame -- queue it exactly once.
+  for (const auto& d : m_deferred_unloads) {
+    if (d.gpu_id == gpu_id) {
+      return false;
+    }
+  }
+  m_deferred_unloads.push_back({tex_id, gpu_id});
+#if defined(__SWITCH__)
+  {
+    if (last_linked_copy) {
+      // FIX 131: held because GOAL still has tbp/mt4hh links to the entry,
+      // not because of a draw stamp -- say so, so hardware logs can tell the
+      // two defer reasons apart.
+      static u32 s_fix126_logged = 0;
+      if (s_fix126_logged < 40 || (s_fix126_logged % 600) == 0) {
+        switch_run_logf("[pool] FIX131 slot-guard hold %u/%u (%zu tbp + %zu mt4hh links)",
+                        tex_id.page, tex_id.tex, tex->slots.size(), tex->mt4hh_slots.size());
+      }
+      s_fix126_logged++;
+    } else {
+      static u32 s_fix124_logged = 0;
+      if (s_fix124_logged < 40 || (s_fix124_logged % 600) == 0) {
+        switch_run_logf("[pool] FIX124 defer unload %u/%u (drawn %llu frames ago, %zu queued)",
+                        tex_id.page, tex_id.tex, (unsigned long long)age,
+                        m_deferred_unloads.size());
+      }
+      s_fix124_logged++;
+    }
+  }
+#endif
+  return false;
+}
+
+size_t TexturePool::retry_deferred_unloads(std::vector<u64>& out_released) {
+  // FIX 124 (AI-assisted): finish the deferrals whose pages have gone idle.
+  // Called once per frame by Loader::update with the pool mutex held. Freed
+  // ids go to out_released (the Loader queues them for the usual paced
+  // delete); returns the number of deferrals still outstanding.
+  for (size_t i = 0; i < m_deferred_unloads.size();) {
+    const DeferredUnload d = m_deferred_unloads[i];
+    auto* tex = m_loaded_textures.lookup_existing(d.tex_id);
+    bool release = false;
+    if (!tex || tex->is_placeholder) {
+      // Entry gone or already placeholder: no pool reference to the id is
+      // left (an earlier retry did the teardown) -- safe to delete.
+      release = true;
+    } else {
+      u64 age = m_draw_frame - tex->last_draw_frame;
+      if (d.gpu_id < m_id_draw_stamps.size()) {
+        const u64 id_age = m_draw_frame - m_id_draw_stamps[d.gpu_id];
+        if (id_age < age) {
+          age = id_age;
+        }
+      }
+      // FIX 131 (AI-assisted): mirror unload_texture_if_idle's slot-linked
+      // guard here -- a deferred unload must not release the last copy of a
+      // still-linked entry just because the page went draw-idle (blackouts
+      // idle everything; the game re-draws the tbp when gameplay resumes).
+      const u32 guard =
+          (tex->gpu_textures.size() == 1 && (!tex->slots.empty() || !tex->mt4hh_slots.empty()))
+              ? m_slot_guard_frames
+              : m_defer_frames;
+      if (age > guard) {
+        // The same teardown unload_texture does, from the retry path.
+        auto it = std::find_if(tex->gpu_textures.begin(), tex->gpu_textures.end(),
+                               [&](const auto& a) { return a.gl == d.gpu_id; });
+        if (it != tex->gpu_textures.end()) {
+          tex->gpu_textures.erase(it);
+        }
+        if (tex->gpu_textures.empty()) {
+          tex->is_placeholder = true;
+        }
+        refresh_links(*tex);
+        release = true;
+      }
+    }
+    if (release) {
+      out_released.push_back(d.gpu_id);
+      m_deferred_unloads[i] = m_deferred_unloads.back();
+      m_deferred_unloads.pop_back();
+#if defined(__SWITCH__)
+      // FIX 124/133 (AI-assisted): rare event -- logs unconditionally (see
+      // the give-site note).
+      switch_run_logf("[pool] FIX124 deferred unload done %u/%u", d.tex_id.page, d.tex_id.tex);
+#endif
+    } else {
+      i++;
+    }
+  }
+  return m_deferred_unloads.size();
 }
 
 namespace {

@@ -547,7 +547,11 @@ if(NINTENDO_SWITCH)
                       dkgl/glow_probe_downsample.vert dkgl/glow_probe_downsample.frag
                       dkgl/glow_draw.vert dkgl/glow_draw.frag
                       # T127: Sprite3 distorter (jak2 scattergun heat haze) via dkgl
-                      dkgl/sprite_distort.vert dkgl/sprite_distort.frag)
+                      dkgl/sprite_distort.vert dkgl/sprite_distort.frag
+                      # FIX 138: BlitDisplays end-of-frame effects via dkgl
+                      # (zoom-blur / slow-time / copy-back / color-filter draws)
+                      dkgl/simple_texture.vert dkgl/simple_texture.frag
+                      dkgl/slow_time.vert dkgl/slow_time.frag)
     set(_DKGL_OUTS "")
     foreach(_sh ${_DKGL_SHADERS})
         string(REPLACE "." "_" _nm ${_sh})
@@ -585,7 +589,10 @@ if(NINTENDO_SWITCH)
                       dkgl/etie.vert dkgl/etie_base.vert
                       # T127: both stages of the distorter differ (vert HEIGHT_SCALE,
                       # frag SCISSOR_HEIGHT)
-                      dkgl/sprite_distort.vert dkgl/sprite_distort.frag)
+                      dkgl/sprite_distort.vert dkgl/sprite_distort.frag
+                      # J9 (AI-assisted): hfrag is a jak3-only native pass; its vert
+                      # baked the jak1 y-scale and drew the mountains ~1.86x too tall.
+                      hfrag.vert)
     set(_JAK2_OUTS "")
     foreach(_sh ${_JAK2_SHADERS})
         string(REPLACE "." "_" _nm ${_sh})

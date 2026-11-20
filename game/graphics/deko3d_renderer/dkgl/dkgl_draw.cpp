@@ -15,6 +15,7 @@
 
 #include "game/graphics/deko3d_renderer/dkgl/dkgl_gl_enums.h"
 #include "game/graphics/deko3d_renderer/dkgl/dkgl_state.h"
+#include "game/switch/run_log.h"  // #J12: notex probe logs (host-safe no-op off Switch)
 
 namespace dkgl {
 namespace {
@@ -625,8 +626,15 @@ void flush_pending(u32 mode, int first, int count, u32 idx_type, u64 idx_off, bo
         ++g_bad_attrib_count;
         if (!g_logged_dead_attrib_buffer) {
           g_logged_dead_attrib_buffer = true;
-          std::fprintf(stderr, "[dkgl] draw skipped: attrib %u buffer %u dead/empty\n", i,
-                       a.buffer);
+          // FIX 139a (AI-assisted): the 2026-11-20 HW run skipped ~1 draw EVERY active
+          // frame this way (attrib counter 17774 over 50460 frames) and the old one-shot
+          // line named no culprit. Print the program + buffer state so the next run pins
+          // the draw family (buffer id alone was not enough to identify it).
+          std::fprintf(stderr,
+                       "[dkgl] draw skipped: attrib %u buffer %u dead/empty (program %s, "
+                       "stride %u, size %d type 0x%x, bo %d valid %d bytes %u)\n",
+                       i, a.buffer, table ? table->program_name : "?", a.stride, a.size,
+                       a.type, bo != nullptr, bo ? (int)bo->valid : -1, bo ? bo->bytes : 0);
         }
         return;  // attrib points at a dead/failed buffer: skip the draw
       }
@@ -717,6 +725,11 @@ void flush_pending(u32 mode, int first, int count, u32 idx_type, u64 idx_off, bo
       }
     } else {
       dk_id = gl_id;  // pool path: the binding IS a raw dktexgpu id
+      // FIX 124 (AI-assisted): tell the pool this id is being drawn. These
+      // binds never go through lookup(tbp), so without the stamp the pool
+      // could unload a page an active level still draws -- the black-wall /
+      // white-box-Jak symptom after area transitions.
+      note_pool_draw(gl_id);
     }
     if (texture_needs_barrier(gl_id)) {
       e->barrier_before_sample();
@@ -732,6 +745,13 @@ void flush_pending(u32 mode, int first, int count, u32 idx_type, u64 idx_off, bo
   }
   if (n_bound_units == 0) {
     ++g_no_texture_draws;
+#if defined(__SWITCH__)
+    // #J12 probe (AI-assisted): which bucket issues the zero-sampler draws (~46/frame
+    // in jak3, 0 in jak2). Budgeted by gk_dkgl_notexprobe.txt on the SD.
+    if (notex_probe_take()) {
+      switch_run_logf("[dkgl] notex probe: zero-sampler draw in bucket %d", cur_bucket_id());
+    }
+#endif
   }
 
   // 9b. TODO #5 (AI-assisted): glBindBufferRange(GL_UNIFORM_BUFFER) ranges (Merc2 bones,
