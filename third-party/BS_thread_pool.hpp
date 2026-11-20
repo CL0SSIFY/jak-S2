@@ -463,6 +463,19 @@ public:
     }
 
     /**
+     * OpenGOAL Switch 2 (AI-assisted): wait for the queued tasks, then join every worker WITHOUT
+     * recreating them. hbloader runs the next NRO inside the same process, so a global pool's
+     * threads must be gone before exit; the destructor afterwards has nothing left to join.
+     */
+    void shutdown()
+    {
+        wait_for_tasks();
+        destroy_threads();
+        thread_count = 0;
+        threads.reset();
+    }
+
+    /**
      * @brief Submit a function with zero or more arguments into the task queue. If the function has a return value, get a future for the eventual returned value. If the function has no return value, get an std::future<void> which can be used to wait until the task finishes.
      *
      * @tparam F The type of the function.

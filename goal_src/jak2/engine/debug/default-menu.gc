@@ -2964,20 +2964,6 @@
       (begin
         (let ((bit (the-as uint (/ arg0 8))))
           (logxor! (-> *pc-settings* cheats) bit)
-          ;; FIX 128 (Switch): the two weather cheats are mutually exclusive.
-          ;; Previously only the in-level mood code cleared the opposite bit,
-          ;; and only after unpausing -- so a lingering weather-bad bit (e.g.
-          ;; left ON from an earlier test) survived a weather-good selection,
-          ;; the saved cheat bits kept Bad Weather ON, and every boot came
-          ;; back rainy no matter which weather the user picked. Now the
-          ;; toggle itself clears the opposite weather bit, so the last
-          ;; weather choice is the one that persists.
-          (when (and (= bit (the-as uint (pc-cheats weather-bad)))
-                     (pc-cheats? (-> *pc-settings* cheats) weather-bad))
-            (logclear! (-> *pc-settings* cheats) (pc-cheats weather-good)))
-          (when (and (= bit (the-as uint (pc-cheats weather-good)))
-                     (pc-cheats? (-> *pc-settings* cheats) weather-good))
-            (logclear! (-> *pc-settings* cheats) (pc-cheats weather-bad)))
           )
         ;; FIX 127 (Switch): persist the toggle immediately. update-cheats only
         ;; calls pc-settings-save when the cheat bits change *within* a single

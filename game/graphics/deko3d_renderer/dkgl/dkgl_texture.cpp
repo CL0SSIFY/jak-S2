@@ -146,11 +146,16 @@ FboObj* fbo_by_id(u32 id) {
 // with dock/undock resizes every switch leaked the previous set of frame-sized render targets
 // (run 14: pool 160 -> 186 -> 232 -> 298 -> 324 MB over four resizes). dktexgpu::release()
 // frees kReleaseDelay presents later, so frames still in flight keep a valid image.
-// Not freed: the frame depth alias (owned by dkdev) and ids exported to the TexturePool
-// (a tbp slot may still name them). Switch 1 keeps the P8 behaviour.
+// Not freed: the frame depth alias (owned by dkdev). Switch 1 keeps the P8 behaviour.
+// Ids exported to the TexturePool ARE freed too (Jak 3 run 16: the PC-WARP frame copy and the
+// FIX 138 BlitDisplays copies are exported, frame-sized, and leaked one set per resize:
+// in-use pool 158 -> 269 -> 295 MB at 1080p over two dock/undock cycles). That is safe because
+// dktexgpu ids are never reused (TextureStore hands out increasing ids): their g_exported entry
+// is KEPT, so bind_texture still redirects a stale id from a tbp slot to the GL texture's
+// current image, and native passes skip an id whose slot_of() is gone (UINT32_MAX).
 void drop_dk_image(u32 dk_id) {
 #if defined(__SWITCH2__)
-  if (dk_id == 0 || dk_id == g_frame_depth_tex || g_exported.count(dk_id) != 0) {
+  if (dk_id == 0 || dk_id == g_frame_depth_tex) {
     return;
   }
   if (dkdev::is_up() && dktexgpu::active()) {

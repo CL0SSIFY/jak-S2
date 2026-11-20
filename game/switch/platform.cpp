@@ -35,6 +35,7 @@ void switch_run_logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)))
 // run_log.h cannot be included in this TU. <atomic> is a plain std header with no u128
 // collision, so it is safe here. The inline variable in run_log.h has external linkage,
 // so this declaration resolves to the very same object.
+#include <algorithm>
 #include <atomic>
 #include <chrono>  // FIX 70: steady_clock for the 10 s [cores] throttle
 extern std::atomic<unsigned int> g_switch_goal_stage;
@@ -645,9 +646,20 @@ extern "C" __attribute__((noreturn)) void diagAbortWithResult(Result res) {
 // __nx_win_exit is the only function here that switch.h doesn't already declare
 // (libnx's default_window.c); the rest (fsdevUnmountAll/fsExit/timeExit/hidExit/
 // appletExit/smExit) come from the libnx headers aggregated by <switch.h> above.
+static void thread_census_report();  // defined with the threadCreate wrap below
+
+#if defined(__SWITCH2__)
+// Switch 2 (AI-assisted): do NOT replace __appExit. libounce's __libnx_exit retires the GPU
+// driver (drako3d) and the window in _closeDrivers() and then closes services; replacing
+// __appExit with the libnx-1 replica below closed the window and sm/applet FIRST, so
+// libounce's later _closeDrivers() retired drako3d with its services already gone. libounce's
+// default __appExit calls userAppExit() first, so the diagnostics live there instead.
+extern "C" void userAppExit() {
+#else
 extern "C" void __nx_win_exit();
 
 extern "C" void __appExit() {
+#endif
   // 1) caller return address + frame-pointer chain (ours + any FP-keeping callers).
   char walk[160];
   int off = 0;
@@ -697,6 +709,9 @@ extern "C" void __appExit() {
     }
   }
 
+  thread_census_report();
+
+#if !defined(__SWITCH2__)
   // 3) faithful teardown (the libnx default; see comment above).
   __nx_win_exit();
   fsdevUnmountAll();
@@ -705,6 +720,7 @@ extern "C" void __appExit() {
   hidExit();
   appletExit();
   smExit();
+#endif
 }
 
 
@@ -1507,6 +1523,102 @@ extern "C" void __wrap_fatalThrow(Result res) {
 // So: some thread calls threadExit() with ThreadVars.thread_ptr == NULL. libnx leaves
 // thread_ptr NULL for any thread it did not create through threadCreate() -- most
 // notably the *main* thread. This wrapper runs before the check and records who.
+// Thread census (AI-assisted, 2026-11-20): Quit -> envSetNextLoad runs the NEXT NRO inside this
+// same process (hbloader does not restart it). Any thread still alive at exit keeps running on
+// top of the next game (run 21/22: the game started after a Quit hangs in early boot / the console
+// powers off). Record every threadCreate (handle + code addresses on the creator's stack) and
+// mark exits, so userAppExit can name the threads that were never stopped.
+extern "C" Result __real_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
+                                      size_t stack_sz, int prio, int cpuid);
+namespace {
+struct ThreadRec {
+  std::atomic<u32> handle{0};
+  std::atomic<bool> alive{false};
+  uintptr_t entry_off = 0;
+  uintptr_t caller_off[6] = {};
+};
+constexpr int kMaxThreadRecs = 96;
+ThreadRec s_thread_recs[kMaxThreadRecs];
+std::atomic_int s_thread_rec_count{0};
+}  // namespace
+
+extern "C" Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
+                                      size_t stack_sz, int prio, int cpuid) {
+  Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
+  if (R_FAILED(rc)) {
+    switch_run_logf("[thread] create FAILED rc=0x%x prio=%d cpu=%d", (unsigned)rc, prio, cpuid);
+    return rc;
+  }
+  const int i = s_thread_rec_count.fetch_add(1, std::memory_order_relaxed);
+  const uintptr_t anchor = (uintptr_t)&switch_platform::get_memory_info;
+  const uintptr_t lo = anchor - 0x10000000ull;
+  const uintptr_t hi = anchor + 0x10000000ull;
+  uintptr_t offs[6] = {};
+  int found = 0;
+  const uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+  for (int k = 0; k < 256 && found < 6; k++) {
+    const uintptr_t v = *(volatile uintptr_t*)(sp + (uintptr_t)k * 8);
+    if (v >= lo && v < hi && (v & 3) == 0 && v != anchor) {
+      offs[found++] = v - anchor;
+    }
+  }
+  if (i < kMaxThreadRecs) {
+    ThreadRec& r = s_thread_recs[i];
+    r.entry_off = (uintptr_t)entry - anchor;
+    for (int k = 0; k < 6; k++) {
+      r.caller_off[k] = offs[k];
+    }
+    r.handle.store(t->handle, std::memory_order_relaxed);
+    r.alive.store(true, std::memory_order_release);
+  }
+  switch_run_logf("[thread] create #%d handle=0x%08x prio=%d cpu=%d entry_off=0x%llx stack_offs="
+                  "0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx",
+                  i, (unsigned)t->handle, prio, cpuid,
+                  (unsigned long long)((uintptr_t)entry - anchor), (unsigned long long)offs[0],
+                  (unsigned long long)offs[1], (unsigned long long)offs[2],
+                  (unsigned long long)offs[3], (unsigned long long)offs[4],
+                  (unsigned long long)offs[5]);
+  return rc;
+}
+
+static void thread_census_mark_exit(u32 handle) {
+  const int n = std::min(s_thread_rec_count.load(std::memory_order_relaxed), kMaxThreadRecs);
+  for (int i = 0; i < n; i++) {
+    if (s_thread_recs[i].handle.load(std::memory_order_relaxed) == handle) {
+      s_thread_recs[i].alive.store(false, std::memory_order_release);
+    }
+  }
+}
+
+// Called from userAppExit: list every recorded thread that never reached threadExit.
+static void thread_census_report() {
+  const int created = s_thread_rec_count.load(std::memory_order_relaxed);
+  const int n = std::min(created, kMaxThreadRecs);
+  int alive = 0;
+  for (int i = 0; i < n; i++) {
+    const ThreadRec& r = s_thread_recs[i];
+    if (!r.alive.load(std::memory_order_acquire)) {
+      continue;
+    }
+    alive++;
+    switch_run_logf("[exit] thread STILL ALIVE #%d handle=0x%08x entry_off=0x%llx stack_offs="
+                    "0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx",
+                    i, (unsigned)r.handle.load(), (unsigned long long)r.entry_off,
+                    (unsigned long long)r.caller_off[0], (unsigned long long)r.caller_off[1],
+                    (unsigned long long)r.caller_off[2], (unsigned long long)r.caller_off[3],
+                    (unsigned long long)r.caller_off[4], (unsigned long long)r.caller_off[5]);
+  }
+  s32 sys_n = -1;
+  if (envIsSyscallHinted(0x66)) {
+    u64 tids[128];
+    if (R_FAILED(svcGetThreadList(&sys_n, tids, 128, INVALID_HANDLE))) {
+      sys_n = -2;
+    }
+  }
+  switch_run_logf("[exit] thread census: created=%d still_alive=%d (excl. main) kernel_list=%d",
+                  created, alive, (int)sys_n);
+}
+
 extern "C" __attribute__((noreturn)) void __real_threadExit(void);
 
 static std::atomic_int s_thread_exit_logged{0};
@@ -1523,6 +1635,9 @@ extern "C" __attribute__((noreturn)) void __wrap_threadExit(void) {
   void* thread_ptr = *(void* volatile*)(tls + 0x1E8);
 
   const bool fatal = (thread_ptr == nullptr) || (magic != 0x21545624u /* '!TV$' */);
+  if (!fatal) {
+    thread_census_mark_exit(handle);
+  }
 
   if (fatal) {
     // This thread is about to abort inside __real_threadExit. Last chance to name it.

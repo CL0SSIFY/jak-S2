@@ -127,9 +127,26 @@ void switch2_jit_publish(u32 goal_addr, u32 size) {
     return;
   }
   if (!g_jit_aliased) {
+    // Run 24 (AI-assisted): Jak 1 started after a Quit aborted here (rc lost: the boot log stops
+    // after boot). Count publishes, log failures to the run log, and retry a few times so a
+    // transient RO/heap failure is told apart from a permanent one.
+    static std::atomic<u32> s_pub_count{0};
+    static std::atomic<u64> s_pub_bytes{0};
     KaihenJitRange range{goal_addr, size};
     Result rc = kaihenJitPublishRanges(&g_ee_jit, &range, 1);
+    for (int attempt = 1; R_FAILED(rc) && attempt <= 3 &&
+                          R_VALUE(rc) != MAKERESULT(Module_Libnx, LibnxError_JitUnavailable);
+         attempt++) {
+      switch_run_logf("[jit] publish 0x%x+0x%x FAILED rc=0x%x (module %u desc %u) after %u ok "
+                      "publishes / %llu KB; retry %d",
+                      goal_addr, size, rc, R_MODULE(rc), R_DESCRIPTION(rc), s_pub_count.load(),
+                      (unsigned long long)(s_pub_bytes.load() / 1024), attempt);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10 * attempt));
+      rc = kaihenJitPublishRanges(&g_ee_jit, &range, 1);
+    }
     if (R_SUCCEEDED(rc)) {
+      s_pub_count.fetch_add(1, std::memory_order_relaxed);
+      s_pub_bytes.fetch_add(size, std::memory_order_relaxed);
       return;
     }
     // LibnxError_JitUnavailable here means RW and RX alias the same memory (not running under
@@ -138,6 +155,7 @@ void switch2_jit_publish(u32 goal_addr, u32 size) {
       char buf[96];
       snprintf(buf, sizeof(buf), "[jit] FATAL: publish 0x%x+0x%x rc=0x%x\n", goal_addr, size, rc);
       switch_boot_log(buf);
+      switch_run_logf("%s", buf);
       abort();
     }
     g_jit_aliased = true;
@@ -649,29 +667,76 @@ RuntimeExitStatus exec_runtime(GameLaunchOptions game_options, int argc, const c
   switch_run_logf("exec_runtime: graphics loop done, joining threads (MasterExit=%d)",
                   (int)MasterExit);
 #endif
+#if defined(__SWITCH2__)
+  // Switch 2 (AI-assisted): "Quit game" must land in the OpenGOAL launcher (or hbmenu), not the
+  // console home menu. Ask hbloader to start the launcher NRO next; without next-load support
+  // hbloader falls back to hbmenu. Each shutdown step below logs an "[exit]" line, which
+  // run_log treats as forensic (written + fsync'd at once), so a death mid-shutdown is located.
+#if defined(SWITCH_GAME_MULTI)
+  if (MasterExit == RuntimeExitStatus::EXIT && envHasNextLoad()) {
+    static const char kLauncher[] = "sdmc:/switch/opengoal/opengoal.nro";
+    const Result nl = envSetNextLoad(kLauncher, kLauncher);
+    switch_run_logf("[exit] next load -> %s rc=0x%x", kLauncher, (unsigned)nl);
+  }
+#endif
+  switch_run_logf("[exit] step: join deci");
+#endif
   // if we have no display, wait here for DECI to shutdown
   deci_thread.join();
 
+#if defined(__SWITCH2__)
+  switch_run_logf("[exit] step: join ee");
+#endif
   // fully shut down EE first before stopping the other threads
   ee_thread.join();
 
+#if defined(__SWITCH2__)
+  switch_run_logf("[exit] step: tm shutdown");
+#endif
   // to be extra sure
   tm.shutdown();
 
+#if defined(__SWITCH2__)
+  switch_run_logf("[exit] step: tm join");
+#endif
   // join and exit
   tm.join();
 
+#if defined(__SWITCH2__)
+  // Thread census, run 23 (AI-assisted): the overlord's global fake-ISO pool (4 workers, started
+  // by a static constructor) was still alive at __appExit, and the next NRO (launcher -> next
+  // game) runs inside this same process: the game started after a Quit hung in InitIOP or the
+  // console powered off. The IOP threads are joined above, so nothing submits any more.
+  if (MasterExit == RuntimeExitStatus::EXIT) {
+    switch_run_logf("[exit] step: fake-iso thread pool shutdown");
+    thpool.shutdown();
+    switch_run_logf("[exit] step: fake-iso thread pool joined");
+  }
+#endif
+
+#if defined(__SWITCH2__)
+  switch_run_logf("[exit] step: Gfx::Exit");
+#endif
   // kill renderer after all threads are stopped.
   // this makes sure the std::shared_ptr<Display> is destroyed in the main thread.
   if (enable_display) {
     Gfx::Exit();
   }
+#if defined(__SWITCH2__)
+  switch_run_logf("[exit] step: Gfx::Exit done");
+#endif
 #if defined(__SWITCH__)
   switch_run_logf("exec_runtime returning, exit code=%d", (int)MasterExit);
 #endif
   lg::info("GOAL Runtime Shutdown (code {})", fmt::underlying(MasterExit));
 #if defined(__SWITCH__)
+#if defined(__SWITCH2__)
+  switch_run_logf("[exit] step: jitClose");
+#endif
   jitClose(&g_ee_jit);
+#if defined(__SWITCH2__)
+  switch_run_logf("[exit] step: jitClose done, returning to main");
+#endif
 #else
   munmap(g_ee_main_mem, EE_MAIN_MEM_SIZE);
 #endif

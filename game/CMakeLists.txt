@@ -652,6 +652,8 @@ if(NINTENDO_SWITCH)
         # FIX 7q -- threadExit is where the 0x1159 abort actually lives (verified by
         # disassembling libnx's thread.o: cbz ThreadVars.thread_ptr -> diagAbortWithResult).
         "-Wl,--wrap=threadExit"
+        # Thread census (AI-assisted): record creations so exit can name leaked threads.
+        "-Wl,--wrap=threadCreate"
         # FIX 7r -- close the last two bypasses. --wrap only rewrites *undefined* refs, so
         # anything calling fatalThrowWithPolicy() directly skipped __wrap_fatalThrow, and
         # any svcBreak() not reached through our diagAbortWithResult override was invisible.
