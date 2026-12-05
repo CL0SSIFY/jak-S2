@@ -62,7 +62,6 @@ void set_int_attrib_draws(bool on);
 #include "game/kernel/common/kboot.h"
 #include "game/kernel/common/kmachine.h"  // T79: offset_of_s7 for texture uploads
 #include "game/runtime.h"
-#include "game/switch/latency.h"
 #include "game/switch/platform.h"
 #include "game/switch/run_log.h"
 #include "game/switch/sdl3_compat.h"
@@ -173,34 +172,6 @@ bool dkload_present() {
 // verified on hardware: sdmc:/switch/<game>/gk_dk_resize.txt. Read once in dk_make_display
 // (main thread, before the game threads exist: fsdev is not thread-safe).
 static bool s_live_resize = false;
-
-// Input latency (AI-assisted, 2026-12-04). Late input poll: pump SDL events (controller state)
-// right before the game thread is woken for its next frame instead of at the top of the render
-// loop, so the frame it computes uses the newest buttons. Default ON; sdmc:/switch/<game>/
-// gk_early_input.txt restores the old order for an A/B. Frame delay: gk_framedelay.txt holding
-// a number of ms (0-12) sleeps that long after the present returns, before polling + waking the
-// game, so its input is read later in the frame (too long = missed frames). Default 0 = off.
-static bool s_late_poll = true;
-static int s_frame_delay_ms = 0;
-
-static void read_latency_flags() {
-  char path[96];
-  snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_early_input.txt",
-           game_version_names[g_game_version]);
-  s_late_poll = access(path, F_OK) != 0;
-  snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_framedelay.txt",
-           game_version_names[g_game_version]);
-  if (FILE* f = fopen(path, "r")) {
-    int ms = 0;
-    if (fscanf(f, "%d", &ms) == 1) {
-      s_frame_delay_ms = std::clamp(ms, 0, 12);
-    }
-    fclose(f);
-  }
-  switch_run_logf("[lat] input poll %s, frame delay %d ms",
-                  s_late_poll ? "late (before waking the game)" : "early (top of render loop)",
-                  s_frame_delay_ms);
-}
 
 [[maybe_unused]] static bool live_resize_requested() {
   char path[96];
@@ -1223,19 +1194,15 @@ class DkDisplay : public GfxDisplay {
   bool m_first = true;
 
   void process_events();
-  void poll_input() {  // AI-assisted: controller + SDL events, stamped for [lat]
+  // AI-assisted (2026-12-04): input pump. Called right before the game thread is woken: the
+  // render thread spends most of each frame blocked in the present, so polling at the top of
+  // the loop left the game reading input ~1 frame old (measured on hardware).
+  void poll_input() {
     m_input_manager->poll_keyboard_data();
     m_input_manager->poll_mouse_data();
     m_input_manager->finish_polling();
     process_events();
-    switch_latency::g_last_poll.store(dk_tick(), std::memory_order_relaxed);
   }
-  // [lat] sums (AI-assisted): see game/switch/latency.h
-  struct LatStats {
-    int n = 0;
-    double age_at_read = 0, wake_to_read = 0, to_present = 0, to_return = 0, max_return = 0;
-  } m_lat;
-  uint64_t m_frame_poll = 0, m_frame_read = 0, m_frame_release = 0;
 };
 
 void DkDisplay::init_splash() {
@@ -1336,9 +1303,8 @@ void DkDisplay::render() {
       dk_loader_start();  // T49
     }
   }
-  if (!s_late_poll) {
-    poll_input();
-  }
+  // Controller + SDL events are pumped at the END of the loop (poll_input, below), right
+  // before the game is woken, so its next frame reads the newest buttons.
   m_display_manager->process_ee_events();
   m_input_manager->process_ee_events();
   m_display_manager->set_game_size(Gfx::g_global_settings.lbox_w, Gfx::g_global_settings.lbox_h);
@@ -1413,11 +1379,6 @@ void DkDisplay::render() {
     std::unique_lock<std::mutex> lock(g_dk->dma_mutex);
     got_chain = g_dk->dma_cv.wait_for(lock, std::chrono::milliseconds(40),
                                       [] { return g_dk->has_data_to_render; });
-  }
-  if (got_chain) {  // AI-assisted [lat]: this chain was built from the game's last pad read
-    m_frame_poll = switch_latency::g_ee_read_poll.load(std::memory_order_relaxed);
-    m_frame_read = switch_latency::g_ee_read.load(std::memory_order_relaxed);
-    m_frame_release = switch_latency::g_release.load(std::memory_order_relaxed);
   }
   if (got_chain && !m_seen_chain) {
     m_seen_chain = true;  // splash review: the game draws from now on
@@ -1706,31 +1667,12 @@ void DkDisplay::render() {
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
   }
 
-  const u64 t_present_ret = dk_tick();
-  if (focused && got_chain && m_frame_poll != 0 && m_frame_read >= m_frame_poll) {
-    // AI-assisted [lat]: input of this frame (poll the game read) -> present call / return.
-    const double ret = dk_ms(m_frame_poll, t_present_ret);
-    m_lat.n++;
-    m_lat.age_at_read += dk_ms(m_frame_poll, m_frame_read);
-    if (m_frame_release != 0 && m_frame_read >= m_frame_release) {
-      m_lat.wake_to_read += dk_ms(m_frame_release, m_frame_read);
-    }
-    m_lat.to_present += ret - ft.submit_ms;
-    m_lat.to_return += ret;
-    m_lat.max_return = std::max(m_lat.max_return, ret);
-  }
-  if (focused && s_frame_delay_ms > 0) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(s_frame_delay_ms));
-  }
-  if (s_late_poll) {
-    poll_input();  // newest buttons for the frame the game is about to compute
-  }
+  poll_input();  // newest buttons for the frame the game is about to compute
 
   // FIX 19: frame_idx must advance every iteration -- it is the engine's liveness signal.
   {
     std::unique_lock<std::mutex> lock(g_dk->sync_mutex);
     g_dk->frame_idx++;
-    switch_latency::g_release.store(dk_tick(), std::memory_order_relaxed);
     g_dk->sync_cv.notify_all();
   }
 
@@ -1810,15 +1752,6 @@ void DkDisplay::render() {
                       m_st.fence / n, m_st.acquire / n, m_st.slow,
                       m_st.slow_ee, m_st.slow_gpu, m_st.slow_vsync, m_st.slow_loader,
                       m_st.slow_cpu);
-      if (m_lat.n > 0) {  // AI-assisted: input latency inside the console (ms, averages)
-        const double ln = (double)m_lat.n;
-        switch_run_logf("[lat] %d frames | input age at game read %.2f | game woken->read %.2f | "
-                        "input->present %.2f | input->present returned %.2f (max %.1f) | "
-                        "poll %s delay %d",
-                        m_lat.n, m_lat.age_at_read / ln, m_lat.wake_to_read / ln,
-                        m_lat.to_present / ln, m_lat.to_return / ln, m_lat.max_return,
-                        s_late_poll ? "late" : "early", s_frame_delay_ms);
-      }
       // T84: per pass "cpu build / gpu" ms averages; gpu world = whole world pass on the GPU.
       char pl[384];
       int pn = 0;
@@ -1955,7 +1888,6 @@ void DkDisplay::render() {
       switch_run_logf("%s", tel);
     }
     m_st = Stats();
-    m_lat = LatStats();
     m_report.start();
   }
 
@@ -1991,7 +1923,6 @@ std::shared_ptr<GfxDisplay> dk_make_display(int /*width*/,
 #else
   s_live_resize = live_resize_requested();
 #endif
-  read_latency_flags();  // main thread (fsdev is not thread-safe)
   dkgl::set_drop_dk_images(s_live_resize);  // frame-sized render targets must not leak per resize
   switch_run_logf("[dk] live resize %s",
                   s_live_resize ? "ON (gk_dk_resize.txt or Switch 2)" : "off (gk_dk_resize.txt enables it)");

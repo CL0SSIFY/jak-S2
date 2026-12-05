@@ -13,7 +13,7 @@
 # No game data, no cover art: players use their own ISO, covers are optional.
 #
 # The extractor binaries come from a GitHub release of the fork's upstream (default:
-# fildicio/jak-project-nx v.1.1.3-Beta-deko3D). The host-side extractor code is the same on
+# fildicio/jak-project-nx v.1.1.4-Beta-deko3D). The host-side extractor code is the same on
 # this branch (the common/ changes only affect the Switch build), so those binaries produce
 # the same data as a local build.
 #
@@ -27,7 +27,7 @@ cd "$ROOT"
 NRO="${1:-build-switch2-all/game/gk.nro}"
 OUT="${2:-build-switch2-release}"
 EXTRACTOR_REPO="${EXTRACTOR_REPO:-fildicio/jak-project-nx}"
-EXTRACTOR_TAG="${EXTRACTOR_TAG:-v.1.1.3-Beta-deko3D}"
+EXTRACTOR_TAG="${EXTRACTOR_TAG:-v.1.1.4-Beta-deko3D}"
 
 [ -f "$NRO" ] || { echo "missing NRO: $NRO" >&2; exit 1; }
 grep -aq "sdmc:/switch/opengoal/opengoal.nro" "$NRO" \
@@ -75,6 +75,17 @@ $( [ "$1" = Windows ] && echo '     double-click  "Start SD Tool.bat"' || echo '
 
 The tool only replaces the program and each game's data folder.
 Your saves (switch/<game>/OpenGOAL/) are never touched.
+
+Updating from an older version: run the tool again with your ISO(s). It
+rebuilds the program and the game data; saves and settings stay.
+
+Mods and texture packs (UNTESTED)
+---------------------------------
+Press X on a game in the launcher to open its mods menu. Build a mod or a
+texture pack for the Switch with the tool ("Mods and texture packs" box, or
+--add-mod jak1=/path/mod.zip / --add-texpack jak1=/path/pack.zip). Mods get
+their own saves; texture packs use your normal saves. Not tested on many
+mods yet: they may crash or break the saves made with them.
 
 Command line instead of the window:
   python3 scripts/switch/switch2_sd_tool.py --cli --iso jak1=/path/jak1.iso --sd /path/to/sdcard

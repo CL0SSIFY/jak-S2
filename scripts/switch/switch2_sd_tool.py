@@ -371,10 +371,10 @@ def cli(argv: list[str]) -> int:
     ap.add_argument("--covers", type=Path)
     ap.add_argument("--extractor", type=Path)
     ap.add_argument("--add-mod", action="append", default=[], metavar="GAME=PATH",
-                    help="EXPERIMENTAL: build an OpenGOAL mod release (zip/tar/folder) for the "
+                    help="UNTESTED: build an OpenGOAL mod release (zip/tar/folder) for the "
                          "Switch (needs the base game built first)")
     ap.add_argument("--add-texpack", action="append", default=[], metavar="GAME=PATH",
-                    help="EXPERIMENTAL: bake a texture pack (zip/folder) for the Switch")
+                    help="UNTESTED: bake a texture pack (zip/folder) for the Switch")
     a = ap.parse_args(argv)
 
     if a.add_mod or a.add_texpack:
@@ -513,8 +513,8 @@ def gui() -> None:
             ttk.Entry(line, textvariable=self.sd_root).pack(side="left", fill="x", expand=True)
             ttk.Button(line, text="Browse...", command=self._pick_sd).pack(side="left")
 
-            # AI-assisted: mods + texture packs (EXPERIMENTAL), built into the same SD tree.
-            modf = ttk.LabelFrame(frm, text="Mods and texture packs (EXPERIMENTAL - needs the "
+            # AI-assisted: mods + texture packs (UNTESTED), built into the same SD tree.
+            modf = ttk.LabelFrame(frm, text="Mods and texture packs (UNTESTED - needs the "
                                             "game built above first)", padding=6)
             modf.grid(row=6, column=0, columnspan=4, sticky="we", **pad)
             modf.columnconfigure(2, weight=1)

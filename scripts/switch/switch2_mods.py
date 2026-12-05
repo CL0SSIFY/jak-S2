@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Mods and texture packs for the OpenGOAL Switch 2 build (AI-assisted). EXPERIMENTAL.
+Mods and texture packs for the OpenGOAL Switch 2 build (AI-assisted). UNTESTED.
 
 Used by switch2_sd_tool.py (GUI + CLI). Python stdlib only; Windows and Linux.
 

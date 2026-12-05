@@ -508,16 +508,16 @@ void draw_menu(uint32_t* px, int stride, const State& s, int sel) {
   draw_text(px, stride, g.body, sub, (kScreenW - text_width(g.body, sub)) / 2, 40 + t.h + 4,
             kMuted);
 
-  // Experimental-feature warning across the top of the menu.
+  // "Untested" warning across the top of the menu.
   {
     constexpr uint8_t kAmber[3] = {255, 184, 64};
     const int wy = 196, wh = 50;
     fill_rrect(px, stride, kMargin, wy, kScreenW - 2 * kMargin, wh, 12, kAmber, 34);
     stroke_rrect(px, stride, kMargin, wy, kScreenW - 2 * kMargin, wh, 12, 2.f, kAmber, 200);
     const int lx = kMargin + 24;
-    const int bw = draw_text(px, stride, g.small, "EXPERIMENTAL", lx, wy + 8, kAmber);
+    const int bw = draw_text(px, stride, g.small, "UNTESTED", lx, wy + 8, kAmber);
     draw_text(px, stride, g.small,
-              "Mods and texture packs may crash the game or break saves made with them.",
+              "Not tested yet: mods and texture packs may crash the game or break their saves.",
               lx + bw + 24, wy + 8, kWhite, 230, kScreenW - 2 * kMargin - (lx - kMargin) - bw - 48);
   }
 

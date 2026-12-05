@@ -15,9 +15,6 @@
 #include "common/util/font/font_utils.h"
 #include "common/util/string_util.h"
 
-#if defined(__SWITCH__)
-#include "game/switch/latency.h"
-#endif
 #include "game/external/discord.h"
 #include "game/graphics/display.h"
 #include "game/graphics/gfx.h"
@@ -233,11 +230,6 @@ u64 CPadGetData(u64 cpad_info) {
     default:  // controller is functioning as normal
       if (pad_state == scePadStateStable || pad_state == scePadStateFindCTP1) {
         scePadRead(cpad->number, 0, (u8*)cpad);
-#if defined(__SWITCH__)
-        if (cpad->number == 0) {
-          switch_latency::on_ee_pad_read(switch_latency::now_tick());  // AI-assisted: [lat]
-        }
-#endif
         // ps2 controllers would send an enabled bit if the button was NOT pressed, but we don't do
         // that here. removed code that flipped the bits.
 
