@@ -101,6 +101,7 @@ add_library(common
         util/diff.cpp
         util/FileUtil.cpp
         util/switch_game.cpp
+        util/mod_overlay.cpp
         util/font/dbs/font_db_jak1.cpp
         util/font/dbs/font_db_jak2.cpp
         util/font/dbs/font_db_jak3.cpp

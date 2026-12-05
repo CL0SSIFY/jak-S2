@@ -5,6 +5,7 @@
 #include "common/log/log.h"
 #include "common/util/Assert.h"
 #include "common/util/FileUtil.h"
+#include "common/util/mod_overlay.h"
 
 #include "game/overlord/jak3/iso.h"
 #include "game/overlord/jak3/isocommon.h"
@@ -503,7 +504,26 @@ void CISOCDFileSystem::ReadDirectory() {
       MakeISOName(&e.name, file_name.c_str());
       e.full_path =
           fmt::format("{}/out/jak3/iso/{}", file_util::get_jak_project_dir().string(), file_name);
+      e.full_path = mod_overlay::resolve(e.full_path);  // AI-assisted: mod / texture pack copy
     }
+  }
+  // AI-assisted: files a mod adds that the base game doesn't have.
+  for (const auto& file_name : mod_overlay::files_in("out/jak3/iso")) {
+    if (file_name.length() >= 16) {
+      continue;
+    }
+    bool known = false;
+    for (const auto& d : g_FileDefs) {
+      known |= mod_overlay::same_name(d.full_path.substr(d.full_path.find_last_of('/') + 1),
+                                      file_name);
+    }
+    if (known) {
+      continue;
+    }
+    auto& e = g_FileDefs.emplace_back();
+    MakeISOName(&e.name, file_name.c_str());
+    e.full_path = mod_overlay::resolve(
+        fmt::format("{}/out/jak3/iso/{}", file_util::get_jak_project_dir().string(), file_name));
   }
 }
 

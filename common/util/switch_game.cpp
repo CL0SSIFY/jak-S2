@@ -29,6 +29,30 @@ std::string switch_game_dir() {
 #endif
 }
 
+namespace {
+std::string& mod_storage() {
+  static std::string s;
+  return s;
+}
+std::vector<std::string>& texpack_storage() {
+  static std::vector<std::string> v;
+  return v;
+}
+}  // namespace
+
+void switch_set_mod_selection(const std::string& mod, const std::vector<std::string>& texpacks) {
+  mod_storage() = mod;
+  texpack_storage() = texpacks;
+}
+
+const std::string& switch_selected_mod() {
+  return mod_storage();
+}
+
+const std::vector<std::string>& switch_selected_texpacks() {
+  return texpack_storage();
+}
+
 void switch_set_game_name(const char* name) {
   for (const char* g : {"jak1", "jak2", "jak3"}) {
     if (std::strcmp(name, g) == 0) {

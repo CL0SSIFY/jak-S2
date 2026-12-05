@@ -337,6 +337,10 @@ int main(int argc, char** argv) {
   } else if (!file_util::setup_project_path(project_path_override)) {
     return 1;
   }
+#if defined(__SWITCH__) && defined(SWITCH_GAME_MULTI)
+  // AI-assisted: the launcher's mod / texture-pack choice. Main thread, before any game thread.
+  switch_apply_mod_selection();
+#endif
 
   if (disable_avx2) {
     // for debugging the non-avx2 code paths, there's a flag to manually disable.

@@ -7,6 +7,7 @@
 
 #include "common/util/Assert.h"
 #include "common/util/FileUtil.h"
+#include "common/util/mod_overlay.h"
 #include "common/util/FsLock.h"
 
 #if defined(__SWITCH__)
@@ -129,6 +130,7 @@ s32 sceOpen(const char* filename, s32 flag) {
 #endif
   switch (flag) {
     case SCE_RDONLY: {
+      name = mod_overlay::resolve(name);  // AI-assisted: mod / texture pack copy
       fp = file_util::open_file(name.c_str(), "rb");
     } break;
 

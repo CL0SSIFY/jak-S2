@@ -16,6 +16,7 @@
 #include "common/log/log.h"
 #include "common/util/Assert.h"
 #include "common/util/FileUtil.h"
+#include "common/util/mod_overlay.h"
 #include "common/util/FsLock.h"
 
 #include "game/common/overlord_common.h"
@@ -74,8 +75,28 @@ int fake_iso_FS_Init() {
       strcpy(e->iso_name, file_name.c_str());
       e->full_path = fmt::format("{}/out/{}/iso/{}", file_util::get_jak_project_dir().string(),
                                  game_version_names[g_game_version], file_name);
+      e->full_path = mod_overlay::resolve(e->full_path);  // AI-assisted: mod / texture pack copy
       fake_iso_entry_count++;
     }
+  }
+
+  // AI-assisted: files a mod adds (new DGOs, levels) that the base game doesn't have.
+  for (const auto& file_name :
+       mod_overlay::files_in(fmt::format("out/{}/iso", game_version_names[g_game_version]))) {
+    bool known = false;
+    for (u32 i = 0; i < fake_iso_entry_count && !known; i++) {
+      known = mod_overlay::same_name(fake_iso_entries[i].iso_name, file_name);
+    }
+    if (known || file_name.length() >= 16) {
+      continue;
+    }
+    ASSERT(fake_iso_entry_count < MAX_ISO_FILES);
+    FakeIsoEntry* e = &fake_iso_entries[fake_iso_entry_count];
+    strcpy(e->iso_name, file_name.c_str());
+    e->full_path = mod_overlay::resolve(
+        fmt::format("{}/out/{}/iso/{}", file_util::get_jak_project_dir().string(),
+                    game_version_names[g_game_version], file_name));
+    fake_iso_entry_count++;
   }
 
   for (u32 i = 0; i < fake_iso_entry_count; i++) {

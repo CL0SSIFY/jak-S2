@@ -10,6 +10,7 @@
 #include "common/log/log.h"
 #include "common/symbols.h"
 #include "common/util/FileUtil.h"
+#include "common/util/mod_overlay.h"
 #include "common/util/Timer.h"
 #include "common/util/font/font_utils.h"
 #include "common/util/string_util.h"
@@ -131,6 +132,7 @@ void InitVideo() {
     path = file_util::get_jak_project_dir() / "out" / game_version_names[g_game_version] / "iso" /
            "SCREEN1.USA";
   }
+  path = mod_overlay::resolve(path);  // AI-assisted: mod copy
   if (!fs::exists(path)) {
     lg::warn("InitVideo: splash screen not found!\n");
 #if defined(__SWITCH__)

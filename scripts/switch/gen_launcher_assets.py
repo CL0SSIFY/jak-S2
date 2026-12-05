@@ -103,12 +103,58 @@ def button(label, text):
     return im
 
 
-def hints():
-    a, p = button("A", "Start"), button("+", "Exit")
-    im = Image.new("RGBA", (a.width + 44 + p.width, max(a.height, p.height)), (0, 0, 0, 0))
-    im.alpha_composite(a, (0, 0))
-    im.alpha_composite(p, (a.width + 44, 0))
+def hint_row(*buttons):
+    bs = [button(l, t) for l, t in buttons]
+    gap = 44
+    im = Image.new("RGBA", (sum(b.width for b in bs) + gap * (len(bs) - 1), max(b.height for b in bs)), (0, 0, 0, 0))
+    x = 0
+    for b in bs:
+        im.alpha_composite(b, (x, (im.height - b.height) // 2))
+        x += b.width + gap
     return im
+
+
+def hints():
+    return hint_row(("A", "Start"), ("X", "Mods"), ("+", "Exit"))
+
+
+def hints_mods():
+    # Mods menu (AI-assisted): one mod at a time, texture packs stack (top wins).
+    return hint_row(("A", "Select"), ("L", "Move up"), ("R", "Move down"), ("B", "Back"))
+
+
+# Runtime text (AI-assisted): mod and texture-pack names are only known on the SD card, so the
+# launcher draws them from a baked glyph atlas. Latin-1 + a few typographic extras; anything
+# else is drawn as '?'.
+FONTS = [("body", False, 34), ("bold", True, 40), ("small", False, 26)]
+CODEPOINTS = list(range(32, 127)) + list(range(160, 256)) + [0x2026, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022]
+
+
+def font_atlas(bold, size):
+    f = font(bold, size)
+    asc, desc = f.getmetrics()
+    glyphs, ims = [], []
+    for cp in CODEPOINTS:
+        ch = chr(cp)
+        l, t, r, b = f.getbbox(ch)
+        w, h = max(0, r - l), max(0, b - t)
+        im = Image.new("L", (max(w, 1), max(h, 1)), 0)
+        if w and h:
+            ImageDraw.Draw(im).text((-l, -t), ch, font=f, fill=255)
+        glyphs.append([cp, 0, 0, w, h, l, t, round(f.getlength(ch))])
+        ims.append(im)
+    atlas_w, x, y, row_h = 1024, 1, 1, 0
+    for g, im in zip(glyphs, ims):
+        if x + g[3] + 1 > atlas_w:
+            x, y, row_h = 1, y + row_h + 1, 0
+        g[1], g[2] = x, y
+        x += g[3] + 1
+        row_h = max(row_h, g[4])
+    atlas = Image.new("L", (atlas_w, y + row_h + 1), 0)
+    for g, im in zip(glyphs, ims):
+        if g[3] and g[4]:
+            atlas.paste(im, (g[1], g[2]))
+    return atlas, glyphs, asc, desc
 
 
 def pill(text):
@@ -160,6 +206,7 @@ def main():
         assets[f"sub_{gid}"] = text_img(sub, font(False, 30), MUTED)
         assets[f"loading_{gid}"] = text_img("Starting " + title.split(":")[0] + "…", font(False, 40), WHITE)
     assets["hints"] = hints()
+    assets["hints_mods"] = hints_mods()
     assets["not_installed"] = pill("Not installed")
     assets["avatar"] = avatar()
     assets["credit"] = text_img("OpenGOAL · Switch 2 port", font(False, 26), MUTED)
@@ -175,6 +222,24 @@ def main():
         lines.append(f"static const unsigned char k_launcher_{name}[] = {{")
         for i in range(0, len(data), 24):
             lines.append("  " + ",".join(str(v) for v in data[i:i + 24]) + ",")
+        lines.append("};")
+        lines.append("")
+    lines.append("struct LauncherGlyph { unsigned short cp, x, y; unsigned char w, h; signed char xoff, yoff; unsigned char adv; };")
+    lines.append("")
+    for fname, bold, size in FONTS:
+        atlas, glyphs, asc, desc = font_atlas(bold, size)
+        data = png_bytes(atlas)
+        atlas.save(os.path.join(OUT, f"font_{fname}.png"))
+        total += len(data)
+        lines.append(f"// font_{fname}: Noto Sans {'Bold' if bold else 'Regular'} {size}px, atlas {atlas.size[0]}x{atlas.size[1]}")
+        lines.append(f"static const unsigned char k_launcher_font_{fname}[] = {{")
+        for i in range(0, len(data), 24):
+            lines.append("  " + ",".join(str(v) for v in data[i:i + 24]) + ",")
+        lines.append("};")
+        lines.append(f"static const int k_launcher_font_{fname}_ascent = {asc}, k_launcher_font_{fname}_descent = {desc};")
+        lines.append(f"static const LauncherGlyph k_launcher_font_{fname}_glyphs[] = {{")
+        for g in glyphs:
+            lines.append("  {%d,%d,%d,%d,%d,%d,%d,%d}," % tuple(g))
         lines.append("};")
         lines.append("")
     with open(os.path.join(OUT, "launcher_assets.h"), "w") as f:

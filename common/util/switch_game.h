@@ -13,6 +13,7 @@
 #if defined(__SWITCH__) && (defined(SWITCH_GAME_NAME) || defined(SWITCH_GAME_MULTI))
 #define SWITCH_HAS_GAME_DIR 1
 #include <string>
+#include <vector>
 
 // "jak1", "jak2" or "jak3". Never null. Multi-game NRO before a game is chosen: "opengoal"
 // (the launcher's own folder, sdmc:/switch/opengoal).
@@ -21,4 +22,12 @@ const char* switch_game_name();
 std::string switch_game_dir();
 // Multi-game NRO only: called once by the launcher before main().
 void switch_set_game_name(const char* name);
+
+// Mods (AI-assisted). The launcher's choice for the chosen game: `mod` = folder name under
+// <game dir>/mods/ ("" = vanilla); `texpacks` = folder names under <game dir>/texpacks/ that
+// are switched on, highest priority first. Function-local statics: safe to set from the
+// launcher's priority-101 constructor.
+void switch_set_mod_selection(const std::string& mod, const std::vector<std::string>& texpacks);
+const std::string& switch_selected_mod();
+const std::vector<std::string>& switch_selected_texpacks();
 #endif

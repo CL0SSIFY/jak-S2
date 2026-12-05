@@ -370,6 +370,7 @@ set(RUNTIME_SOURCE
         switch/platform.cpp
         switch/game_select.cpp
         switch/launcher_ui.cpp
+        switch/mod_select.cpp
         system/background_worker.cpp
         system/Deci2Server.cpp
         system/hid/devices/dualsense_effects.cpp

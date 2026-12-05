@@ -6,4 +6,10 @@
 // exits back to hbmenu. Must run before anything opens a log or initializes graphics.
 // (AI-assisted)
 void switch_run_game_picker();
+
+// Mods (AI-assisted): applies the launcher's choice for the chosen game -- file overlay roots
+// (mod first, then the switched-on texture packs, top first) and, for a mod, its own save and
+// settings folder (<game dir>/mods/<mod>/OpenGOAL/). Call from main() right after
+// file_util::setup_project_path(), before any game thread exists.
+void switch_apply_mod_selection();
 #endif

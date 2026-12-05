@@ -39,5 +39,35 @@ int main(int argc, char** argv) {
   shot("-sel1.png");
   s.loading = true;
   shot("-loading.png");
+  s.loading = false;
+
+  // Mods (AI-assisted): status line + the per-game mods menu with sample entries.
+  s.selected = 1;
+  s.status[1] = "Mod: Jak II Randomizer  \xC2\xB7  2 texture packs";
+  shot("-status.png");
+  s.menu.open = true;
+  s.menu.mods = {
+      {"Vanilla", "", "Play the game as it shipped, with your normal saves.", false},
+      {"Jak II Randomizer", "v0.9.2  \xC2\xB7  by randomizer-team",
+       "Shuffles missions, weapon unlocks and secrets. Every new save gets its own seed, so "
+       "no two runs are the same.",
+       true},
+      {"Zero Gravity Mar - an extremely long mod name that will need cutting off", "v1.0",
+       "", false},
+  };
+  s.menu.packs = {
+      {"HD Haven City", "v2.1  \xC2\xB7  by someone", "Sharper city textures.", true},
+      {"Classic Daxter skin", "", "Daxter as he looked in the first game.", true},
+      {"Crispy UI fonts", "v1.0", "", false},
+  };
+  s.menu.cursor = 1;
+  shot("-mods.png");
+  s.menu.cursor = 4;
+  shot("-mods-pack.png");
+  s.menu.mods.resize(1);
+  s.menu.mods[0].on = true;
+  s.menu.packs.clear();
+  s.menu.cursor = 0;
+  shot("-mods-empty.png");
   return 0;
 }

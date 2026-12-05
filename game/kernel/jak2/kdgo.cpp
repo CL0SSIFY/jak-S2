@@ -5,6 +5,7 @@
 #include "common/log/log.h"
 #include "common/util/BitUtils.h"
 #include "common/util/FileUtil.h"
+#include "common/util/mod_overlay.h"
 #include "common/util/Timer.h"
 
 #include "game/kernel/common/Ptr.h"
@@ -151,6 +152,7 @@ void load_and_link_dgo_from_c_fast(const char* name,
   // open the DGO file:
   auto file_path = file_util::get_jak_project_dir() / "out" / game_version_names[g_game_version] /
                    "iso" / name_on_cd;
+  file_path = mod_overlay::resolve(file_path);  // AI-assisted: mod copy
   auto fp = file_util::open_file(file_path, "rb");
   if (!fp) {
     lg::die("Failed to open DGO: {}, path {}\n", name, file_path.string());

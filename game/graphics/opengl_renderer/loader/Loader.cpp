@@ -7,6 +7,7 @@
 
 #include "common/global_profiler/GlobalProfiler.h"
 #include "common/util/FileUtil.h"
+#include "common/util/mod_overlay.h"
 #include "common/util/Timer.h"
 #include "common/util/compress.h"
 
@@ -591,7 +592,7 @@ std::optional<std::string> Loader::pick_prefetch_target_locked() {
   // Never hand the loader thread a name without a file: read_binary_file
   // throws on a missing file and the whole process dies. Retire bad names
   // for the session so we don't stat the SD card every frame.
-  if (!fs::exists(m_base_path / fmt::format("{}.fr3", best))) {
+  if (!fs::exists(mod_overlay::resolve(m_base_path / fmt::format("{}.fr3", best)))) {
     m_prefetch_retired.insert(best);
     return std::nullopt;
   }
@@ -1291,7 +1292,7 @@ void Loader::loader_thread() {
       // load the fr3 file
       prof().begin_event("read-file");
       Timer disk_timer;
-      auto data = file_util::read_binary_file(m_base_path / fmt::format("{}.fr3", lev));
+      auto data = file_util::read_binary_file(mod_overlay::resolve(m_base_path / fmt::format("{}.fr3", lev)));
       double disk_load_time = disk_timer.getSeconds();
       prof().end_event();
 
@@ -1391,7 +1392,7 @@ void Loader::loader_thread() {
  * This should be called during initialization, before any threaded loading goes on.
  */
 const tfrag3::Level& Loader::load_common(TexturePool& tex_pool, const std::string& name) {
-  auto data = file_util::read_binary_file(m_base_path / fmt::format("{}.fr3", name));
+  auto data = file_util::read_binary_file(mod_overlay::resolve(m_base_path / fmt::format("{}.fr3", name)));
 
   auto decomp_data = compression::decompress_zstd(data.data(), data.size());
   Serializer ser(decomp_data.data(), decomp_data.size());
