@@ -141,21 +141,23 @@ FboObj* fbo_by_id(u32 id) {
   return f->live ? f : nullptr;
 }
 
-// Switch 2 (AI-assisted): free a dkgl texture's dk image when it is dropped (respecify /
-// delete). P8 left them allocated "by design", harmless while the frame size never changed;
-// with dock/undock resizes every switch leaked the previous set of frame-sized render targets
-// (run 14: pool 160 -> 186 -> 232 -> 298 -> 324 MB over four resizes). dktexgpu::release()
-// frees kReleaseDelay presents later, so frames still in flight keep a valid image.
-// Not freed: the frame depth alias (owned by dkdev). Switch 1 keeps the P8 behaviour.
-// Ids exported to the TexturePool ARE freed too (Jak 3 run 16: the PC-WARP frame copy and the
-// FIX 138 BlitDisplays copies are exported, frame-sized, and leaked one set per resize:
-// in-use pool 158 -> 269 -> 295 MB at 1080p over two dock/undock cycles). That is safe because
-// dktexgpu ids are never reused (TextureStore hands out increasing ids): their g_exported entry
-// is KEPT, so bind_texture still redirects a stale id from a tbp slot to the GL texture's
-// current image, and native passes skip an id whose slot_of() is gone (UINT32_MAX).
+// FIX 155 (AI-assisted; Switch 1 subset of the Switch 2 fork's drop_dk_image): free a dkgl
+// texture's dk image when the GL texture is dropped (respecify / delete). Off by default:
+// without live resize the frame size never changes and P8 applies (image memory kept, exactly
+// as before this change). With gk_dk_resize.txt on, every dock/undock would otherwise leak the
+// previous set of frame-sized render targets (Switch 2 fork run 14: image pool 160 -> 186 ->
+// 232 -> 298 -> 324 MB over four resizes). dktexgpu::release() frees kReleaseDelay presents
+// later, so frames still in flight keep a valid image. Not freed: the frame depth alias
+// (owned by dkdev). Ids exported to the TexturePool are released too (Switch 2 fork run 16:
+// the PC-WARP frame copy and the FIX 138 BlitDisplays copies are frame-sized): dktexgpu ids
+// are never reused and the g_exported entry is KEPT on respecify, so bind_texture still
+// redirects a stale id from a tbp slot to the GL texture's current image, and native passes
+// skip an id whose slot_of() is gone.
+bool s_drop_dk_images = false;
+
 void drop_dk_image(u32 dk_id) {
-#if defined(__SWITCH2__)
-  if (dk_id == 0 || dk_id == g_frame_depth_tex) {
+#if defined(__SWITCH__)
+  if (!s_drop_dk_images || dk_id == 0 || dk_id == g_frame_depth_tex) {
     return;
   }
   if (dkdev::is_up() && dktexgpu::active()) {
@@ -198,6 +200,10 @@ u32 materialize(TexObj& t, u32 gl_id) {
 
 }  // namespace
 
+void set_drop_dk_images(bool on) {
+  s_drop_dk_images = on;
+}
+
 // ---- textures -----------------------------------------------------------------
 void gen_textures(int n, u32* out) {
   for (int i = 0; i < n; ++i) {
@@ -220,8 +226,8 @@ void delete_textures(int n, const u32* in) {
   for (int i = 0; i < n; ++i) {
     TexObj* t = tex_by_gl(in[i]);
     if (t) {
-      drop_dk_image(t->dk_tex_id);  // S2: freed; S1: P8, the image memory is kept
-      *t = TexObj{};
+      drop_dk_image(t->dk_tex_id);  // FIX 155: freed only with live resize on; else P8, kept
+      *t = TexObj{};  // drops dk_tex_id
     }
     for (auto it = g_exported.begin(); it != g_exported.end();) {
       it = it->second == in[i] ? g_exported.erase(it) : std::next(it);
@@ -360,7 +366,7 @@ bool tex_image_2d(int level, u32 internal_format, int w, int h, u32 format, u32 
       if (t->dk_tex_id != 0) {
         ++g_respecify_count;
       }
-      drop_dk_image(t->dk_tex_id);
+      drop_dk_image(t->dk_tex_id);  // FIX 155: freed only with live resize on; else P8, kept
       t->dk_tex_id = 0;
       t->was_rendered_to = false;
       t->barrier_done = false;
@@ -729,7 +735,7 @@ void renderbuffer_storage(u32 internal_format, int w, int h) {
     ++g_bad_tex_format_count;  // colour renderbuffers: no user
   }
   if (t->w != w || t->h != h) {
-    drop_dk_image(t->dk_tex_id);  // S2: freed (dock/undock resizes); S1: P8, kept
+    drop_dk_image(t->dk_tex_id);  // FIX 155: freed only with live resize on; else P8, kept
     t->dk_tex_id = 0;  // respecified: a new image is materialized lazily
   }
   t->w = w;

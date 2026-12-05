@@ -1305,6 +1305,12 @@ lines at that timestamp for a wrong texture (row-M class).
   for f in GAME.CGO TSZ.DGO; do cp "$SD/$f" "$B/jak2-$f.$(md5 -q "$SD/$f" | cut -c1-8).bak"; cp "$ISO/$f" "$SD/$f"; done
   md5 -q "$SD/GAME.CGO" "$SD/TSZ.DGO"   # expect 8da29cac… / 0efa34e0…
   ```
+  **SUPERSEDED (2026-11-23 audit):** this deploy happened via the Nov-18 sessions —
+  the card now holds the later superset build `GAME.CGO 104e34cc…` (full-tree md5
+  diff vs local, see the "Card now carries" list below), which includes this fix.
+  The `8da29cac` md5s above are historical. jak2 in-session VO switching is
+  verified deployed; see the FIX 156 section (bottom of file) for the full
+  language-menu audit — jak3 had the same bug, unfixed until then.
 - Cleanup trap hit twice this session: the rebuild resurrects ALL language files.
   This time `rm VAGWAD.*` also killed ENG/ITA locally (restored via rebuild, md5s
   unchanged `f7b3ae73…`/`5de6270f…`). Always delete with an EXPLICIT name list.
@@ -3022,3 +3028,475 @@ The user ran the deployed build in the desert. Results, in reading order:
   `[dkgl] FIX146 bad dma bucket ...` + raw quads around the tag (to find what overwrites it).
 - Card: `jak3.nro md5 ba73038b2fb9db5966fb14115ff497df` (backup `jak3.nro.bak632aeeb8-fix145`, logs `*.fix145run`;
   copies in `hw-logs/jak3-crash-20261119-1143/`).
+
+## 2026-11-23 jak3 perf review + FIX 154 — BCn kept compressed on the jak3 dk path (AI-assisted)
+
+Parallel-agent coordination note: this session's change (FIX 154) touches ONLY
+`game/graphics/opengl_renderer/loader/LoaderStages.cpp` (3 gates + 1 log line) and
+docs — no overlap with the FIX 136-146 files, no baseline change for any 🟡 task.
+Full review with ranked recommendations:
+`docs/deko3d/jak3-perf-review-20261123.md` (sources: Nov-20 run `jak3.nro
+3455b421`, Nov-19 fix152 session).
+
+- Root cause found for the jak3 loader hitches + 414 MB pools: the compressed-BCn
+  upload path was gated `GameVersion::Jak2` in THREE places, so jak3 CPU-decoded
+  every BCn level texture to RGBA (FIX 91 path, 326-738 textures per burst,
+  31-48 ms) and paid 4-8x VRAM + sampling bandwidth — while the GPU limit is
+  tie/tfrag texture sampling.
+- FIX 154: `decode_level_bcn_to_rgba` early-return (dk path) now covers Jak3;
+  both upload gates (32-px-tall deko3d layout-bug RGBA8 fallback +
+  `dktexgpu::upload_bcn_mipped` with the level-0 fallback) now cover Jak3 via
+  `dk_bcn_game`. One-shot log: `[texfmt] FIX 154 jak3 dk path: BCn kept
+  compressed (no CPU decode)`.
+- `gk_nodecode.txt` is now a SAFE jak3 A/B (with the flag the CPU decode runs and
+  the upload sees RGBA — previously it produced "malformed BCn skipped" and an
+  untextured world, so it was NOT a valid A/B before this fix).
+- Jak1 and the desktop/GL paths unchanged (all gates are `dkdev::is_up()`-guarded).
+- dk-lint PASS. check-switch.sh jak3 + NRO deploy: see the card line below.
+- Card (2026-11-23): `jak3.nro md5 e358bbfaae3fca55b5c3d40c42381b62` (build
+  `PASS: jak3 nro=build-switch-jak3/game/gk.nro`; previous card build
+  `234c86bf` rotated to `jak3.nro.bak234c86bf-fix153`).
+
+HW retest reading order (jak3, one run):
+1. `[texfmt] FIX 154 jak3 dk path: BCn kept compressed` once at boot (positive
+   confirmation the gate took).
+2. `[dk] loader: BCn textures 32 px tall decoded to RGBA8 (deko3d layout bug)`
+   may fire for jak3 — that's the layout-bug fallback doing its job, expected.
+   Visual regression to watch: mountains/strip textures sampled as b/w
+   checkerboard (the HW 2026-11-11 jak2 bug class; any new size beyond 32-px
+   would mean the layout bug has more cases — report the exact WxH).
+3. World fully textured (biggest regression risk); then perf: `stage texture`
+   loses the 31-48 ms decode bursts, `slow setup` should drop under the 8 ms
+   budget, `pools` should shrink well under 414 MB, `[dk] tex live=` and
+   image-pool pressure drop.
+4. Optional A/B: drop `gk_nodecode.txt` on the card to restore the CPU decode
+   for one run and compare loader `slow setup` / `stage texture` lines.
+
+Next perf work (from the review, ranked): (2) loader hitch spread if
+`slow setup` stays > 8 ms; (3) b570 PARTICLES 1.2-3.7 ms — consider a lower
+jak3 `set_near_fade` threshold and extending the sprite fade to mode-3 beams;
+(4) EE-bound scenes: GOAL profiler (FIX 150 is in) in one such scene;
+(5) log hygiene: buffer/trim `[RpcSync]`/`[sceOpen]` spam + the 12 MB
+`gk_run_log.txt` written to FAT32 during gameplay.
+
+
+## 2026-11-23 FIX 155 — Switch 2 fork triage + portable subset (live resize, drop-image, FATAL debug log) (AI-assisted — second concurrent agent's work, finished + verified here)
+
+Source: fork `clossify/switch2-port` (CL0SSIFY jak-S2) @ `e2bc7c9d1`, triaged hunk by
+hunk in `docs/deko3d/clossify-switch2-port-triage.md`. Everything `__SWITCH2__` /
+drako3d / kaiHEN is bucket c (future Switch 2 branch); the fork's `goal_src` hunks are
+regressions (they pre-date our FIX 126/128/129) and were never touched. Ported: the
+Switch 1 safe subset, all opt-in or logging-only:
+
+1. `dkdev::resize()` + `make_fb_layouts()` + `fb_width()/fb_height()`
+   (`dk_device.cpp/.h`): rebuild swapchain + colour images + depth at a new size,
+   waits both queues idle, destroys the old swapchain before its memblocks, restores
+   the previous size if the new one cannot be built (an improvement over the fork).
+   Switch 1 P1.2b variant: dock/undock follows live, handheld 1280x720 <-> docked
+   1920x1080 (the FIX 73c sizes). **Opt-in: `sdmc:/switch/<game>/gk_dk_resize.txt`**;
+   decided once in `dk_make_display` (main thread, fsdev is not thread-safe).
+2. `dkgl::set_drop_dk_images` (`dkgl_texture.cpp`): on live-resize only, a deleted /
+   respecified / renderbuffer-resized texture also releases its dk image
+   (`dktexgpu::release`, kReleaseDelay presents later). Off = P8, exactly the old
+   behaviour. Protects `g_frame_depth_tex` (the glow alias) and defers past frames
+   in flight. Fixes the fork's observed leak (pool 160 -> 324 MB over 4 resizes).
+3. Glow: `set_frame_size()` re-aliases the frame depth after a resize (the fork's
+   GPU-fault-after-resize bug — stale alias into freed memory).
+4. `clamp_to_fb()` in `blit_frame_to`/`blit_prev_frame_to` (negative-origin rects pass
+   through unchanged, as before).
+5. `dk_debug_cb`: a failed call logs as "FATAL" = forensic (on the card at once).
+6. `run_log.h`: with `sdmc:/gk_sync_log.txt` on the card EVERY line is forensic
+   (fsync each line, ~6 ms — opt-in diagnostic for whole-console power-offs).
+7. `test_dkgl_shader_gen.cpp`: program list synced with the FIX 138 programs
+   (`simple_texture`, `slow_time`) — `DkglShaderGen.UniformTables` was FAILING at
+   HEAD (26 tables vs 24 names), now 41/41.
+
+Default behaviour with no flag files on the card: unchanged (resize never runs,
+drop-dk-image is off, log is buffered as before).
+
+- dk-lint PASS. `check-switch.sh`: **jak1 PASS md5 5c5e9921921f0ae5ee60854bccff0fb0,
+  jak2 PASS md5 3cc8f961..., jak3 PASS md5 b64ed6001a40e77acd684a89afca6ae6** (all
+  three built with the change; only jak3 deployed).
+- Host: `Dkgl*` 41/41 PASS. Full `goalc-test` suite: ~1000 tests OK, then the
+  GOAL-JIT tests die with SIGILL (132) — **proven pre-existing**: identical
+  `--gtest_filter` run on a clean-HEAD binary (diff stashed) reproduces EXIT=132 at
+  the same point, and the crash point moves between runs (Jak1Kernel ~955 /
+  ArithmeticTests ~1000). Host x86_64-under-Rosetta JIT flakiness, renderer-only diff
+  cannot reach it. Recorded so nobody chases it as a FIX 155 regression.
+- Card (2026-11-23 12:25): `jak3.nro md5 b64ed6001a40e77acd684a89afca6ae6` (FIX
+  154 + 155). Previous card build `e358bbfa` (FIX 154, still untested on HW) rotated
+  to `jak3.nro.bake358bbfa-fix154`.
+
+HW test (jak3, one run, all optional features OFF by default):
+1. Normal boot — expect `[dk] live resize off (gk_dk_resize.txt enables it)` and the
+   FIX 154 line; world/textures/perf as in the FIX 154 checklist above (this NRO
+   contains both fixes — one run covers both).
+2. Optional dock/undock probe: put `gk_dk_resize.txt` on the card, dock/undock a few
+   times → `[dk] resized 1280x720 -> 1920x1080 (depth 1), <ms> ms`; image pool / tex
+   live must stay level across repeats (the leak fix), glow must still work, no
+   `[dk] resize ... FAILED`. This is plan P1.2b's Switch 1 arrival.
+3. Optional: `sdmc:/gk_sync_log.txt` for a power-off debugging session only (~6 ms
+   per log line while present).
+
+
+
+
+## 2026-11-23 FIX 156 — language-menu audit + jak3 in-session audio-language fix (AI-assisted)
+
+**User report:** "check if the language menu settings is actually working — we fixed
+that in jak2 already, I don't think it works."
+
+**Audit result (all three games, full GOAL→RPC→overlord chain):**
+- **jak2 — WORKS, fix deployed.** The §3 fix (`(set-language lang)` direct call in
+  `game-options-pc-sound-language` on-confirm) is in the source
+  (`goal_src/jak2/pc/progress/progress-static-pc.gc:417`) and in the built data:
+  deterministic rebuild reproduces `GAME.CGO 104e34cc…`, which the Nov-18 full-tree
+  md5 diff confirmed is what the card holds. Switch Speech Language in Options →
+  voices switch from the NEXT spoken line. Text Language = restart only (upstream
+  limitation — ND's own code comment: the on-confirm `load-level-text-files` reload
+  "doesn't actually work"; `load-game-text-info` picks `{N}COMMON.TXT` from
+  `*pc-settings* text-language` at load time). Subtitle Language = live (read at
+  subtitle draw time, `pc/subtitle2.gc:109`).
+- **jak1 — WORKS, live.** The cycler writes only `default.language` through
+  `value-to-modify`, the diff path fires, RPC goes out live; overlord prints
+  `IOP language: <lang>` per switch.
+- **jak3 — HAD THE SAME BUG, never fixed → this is what the user saw.**
+  `game-options-pc-sound-language` on-confirm wrote BOTH
+  `user-default audio-language` AND `user-current audio-language`, so
+  `setting-control`'s update() (`engine/game/settings.gc:1628`) never saw a change
+  and never sent the `set-language` RPC. The overlord's `g_pszLanguage` (set only by
+  `SoundCommand::SET_LANGUAGE`, `game/overlord/jak3/srpc.cpp:543`, consumed by
+  `EEVagAndVagWad` → `VAGWAD.<lang>`, `iso_api.cpp:45`) stayed on the boot language
+  until a full restart. **Restart DID apply it** (boot update path), so it looked
+  exactly like the old jak2 bug.
+
+**Fix (`goal_src/jak3/pc/progress/progress-static-pc.gc`, on-confirm):** direct
+`(set-language lang)` call, mirroring jak2's fix and replicating the update path's
+unsupported-language remap (`uk-english/korean/russian/dutch/portuguese` → english
+VO — same `case` as `settings.gc:1630`). Carousel index == `language-enum` value
+(english 0 … uk-english 11, `kernel-defs.gc`), so `(the-as language-enum index)` is
+correct. Saved settings are unchanged — behaviour identical to before, just applied
+live. NOTE the update-path `rpc-busy` guard is deliberately NOT replicated: a
+one-shot confirm can't retry, and the RPC queue serializes anyway (jak2's shipped
+fix has no guard either).
+
+**Build (GOAL arm64, `make-group "iso"`, 1164 targets, 0 errors):** first attempt
+failed on my own missing paren (reader error at EOF — added `let` without its
+close). `GAME.CGO 64ba6b2e…` → **`06f798334cb9e9bfe0fc3075ce9ed31e`**, deterministic
+(rebuild reproduces byte-for-byte). **Only GAME.CGO changed** (no DGO relink) —
+deploy is that one file. No NRO change (pure GOAL).
+
+**jak2 side-verification this session:** deterministic rebuild reproduces
+`104e34cc` unchanged; the make-group run re-resurrected 30 pruned language files
+locally (`{1,2,3,5,6,8..22}COMMON.TXT`, `SCREEN1.{FRE,GER,JAP,KOR,SPA}`,
+`VAGWAD.{FRE,GER,JAP,KOR,SPA}`) — re-deleted with the explicit name list, local iso
+back to the 555-file keep state, keep-list md5s unchanged
+(VAGWAD.ENG/ITA `f7b3ae73…`/`5de6270f…`). jak3's iso was never language-pruned,
+nothing to clean there.
+
+**DEPLOY DONE — 2026-11-23 12:46 (card remounted; this session).** The card's
+pre-deploy jak3 GAME.CGO was actually `64ba6b2e` (Nov-19 build), not `3861ef8b`
+(the "Card now carries" list at ~line 2541 was stale on this item). Old build
+rotated in-place to `GAME.CGO.bak64ba6b2e-pre156` (card iso dir), FIX 156 build
+copied, `._GAME.CGO*` purged, `sync`, md5 verified on card:
+**`06f798334cb9e9bfe0fc3075ce9ed31e`** ✔. HW language test still pending (below).
+
+**HW test (jak3, after the data deploy):** boot, Options → Audio Language, switch
+English ↔ Italian mid-game, confirm → next spoken dialog line switches language
+with no restart. Optional log evidence: `[RPC Loader] Got set language command <n>`
+(overlord PLAYER_RPC category, if logging is on in the run log).
+
+---
+
+## 2026-11-23 HW run verdict — FIX 154/155 perf VERIFIED; jak3 menu-audio glitch triaged; FIX 156 deployed (AI-assisted)
+
+Run analyzed: 2026-11-23 12:29–12:36 (~7.5 min), NRO `b64ed600` (FIX 154+155),
+GAME.CGO still the pre-156 `64ba6b2e` at run time. Sources: card `gk_run_log.txt`
+(last session = lines 145951+), `gk_stdout.txt` (last session from the
+`[texfmt] FIX 154` line), `gk_boot_log.txt` (last boot), `dk_replay.dma/golden`
+(captured 12:31 — R1 chain worked).
+
+**FIX 154 (BCn kept compressed) — WORKS on HW:**
+- `[texfmt] FIX 154 jak3 dk path: BCn kept compressed (no CPU decode)` present in
+  `gk_stdout.txt`; **zero** `FIX 91 ... -> RGBA` decode bursts in the whole session
+  (pre-fix logs: 486 lines, up to 606 textures / 40.9 ms per burst, 31–48 ms hitches).
+- `[dk] loader: BCn textures 32 px tall decoded to RGBA8 (deko3d layout bug)` fired
+  once — expected fallback, no new sizes, no checkerboard regression reported.
+- tex live mem **121 MB** (ocean, ~2950 live) vs **168 MB** in the pre-fix
+  `fix145run`; `level title ready in 0.20s`; `slow setup` worst 9.6 ms (fix145:
+  9.7 ms — no regression, no 31–48 ms bursts anywhere).
+- fps: steady **60.0** in-game (`0 over 16.7` windows, gpu top ≤1.7 ms/frame),
+  title screen locked 60.0; dips only at boot load (24.8), heavy-combat windows
+  (51–53, EE-bound + the sound retrigger storm below), one 46.8 at a transition.
+- Note: `pools 414440 KB` in `[dk] fps` lines is the **fixed boot-time arena** and
+  is unchanged pre/post fix — the VRAM win shows up in `tex live mem`, not there.
+
+**FIX 155 — OK:** `[dk] live resize off (gk_dk_resize.txt enables it)` at boot;
+`gk_fatal.txt` 0 bytes (no crash); run ended cleanly at 12:36.
+
+**jak3 menu-audio glitch (user report: "menu stopped emitting any audio to select
+things") — triaged, PRE-EXISTING, not a FIX 154/155 regression:**
+- In EVERY title-menu window of EVERY captured jak3 run (j13probes Nov-19 → today),
+  the `[aud]` watchdog shows **0–1 plays/10 s** while the user navigates
+  (`live 1` ambient keeps playing, `late 0` — output stream healthy). Gameplay sound
+  in the same sessions works fine (hundreds of plays/10 s).
+- jak2's title/options menu DOES emit (98–433 plays/10 s during the Nov-20
+  language-menu run) — so it's a jak3-specific gap.
+- Menu beeps are `(sound-play "generic-beep"/"roll-over")` in
+  `goal_src/jak3/pc/progress/progress-pc.gc` (lines ~939–1013) →
+  `sound-play-by-name` (gsound.gc:671, gated on `*sound-player-enable*`) →
+  `*sound-player-rpc*` → kernel `rpc-call` port 0 → overlord `RPC_Player` →
+  `snd_PlaySoundByNameVolPanPMPB` → the `[aud] plays` counter. All of that
+  machinery is shared with jak2 and provably works in jak3 gameplay — but the
+  menu's calls never become plays. Static chase through gsound.gc / rpc-h.gc /
+  kdgo.cpp (RpcBind/RpcCall/RpcBusy) / overlord srpc.cpp found no version-gated
+  hole. Remaining suspects: the menu code never reaches those `sound-play` lines,
+  or the `defbehavior process-drawable` context drops them before the RPC flush.
+- **Next step (FIX 157 candidate):** one-shot GOAL probe in jak3
+  `sound-play-by-name`: `(format 0 "[SND157] play enable=~A name-lo=~D~%" ...)` →
+  goes to `gk_stdout.txt`; one title-menu run answers whether the call happens
+  and whether `*sound-player-enable*` is `#f` at that moment.
+- Related, separate: combat windows show the FIX 121/122 retrigger storm
+  (plays 2911/10 s, `limit` 2440, instant-death ~800) — that's the known CPU cost
+  in combat dips, unchanged by these fixes.
+
+**Log hygiene (perf-review item 5) — now urgent:** this 7.5-min session wrote a
+13.4 MB `gk_run_log.txt` (~162k lines: `[pool] give/unload` ~90k, `[goal]`
+profiler ~47k) and 2.7 MB `gk_stdout.txt` (25k `lookup eye failed for ...` lines).
+Trim/gate these before the next long session.
+
+**Card state after this session:** jak3.nro `b64ed600` (unchanged, good), GAME.CGO
+`06f798334cb9e9bfe0fc3075ce9ed31e` (FIX 156, deployed 12:46, see above).
+Pending HW tests: (1) jak3 audio-language switch mid-game (FIX 156); (2) the
+menu-audio probe above.
+
+---
+
+## 2026-11-23 (late) — Catacombs tunnel bug root-caused + FIX 158 (AI-assisted)
+
+**User report:** in the Catacombs (`comb`, the driving mission), after the first
+tunnel the tunnel disappears. Seen on older builds too — pre-existing, NOT the
+shrub fog cull (comb is drawn by the **tie** pass: gpu top tie7 4.34 / tie1 2.80 /
+tie6 0.50 ms; tfrag 0.03, shrub 0.00) and not FIX 156/157.
+
+**Root cause (from the gk_run_log comb session, t=526..571): 31 hard
+buffer-pool acquire failures in the first 45 s of the mission** (`pool fail=`
+5→10→19→27→31, frozen after t=571), zero `[loader] reclaim` evictions (no
+victim: all levels active/desired), zero tie `dropped`, zero tex/ubo failures.
+The comb mission streams comba..combx (7 area files) on top of wasteland +
+city + common — the fixed 384 MB (T57) pool region ran out mid-stream.
+`GpuBufferPool::dk_acquire` returned id 0 (FIX 33 contract), LoaderStages never
+retries, and the native tie/tfrag/shrub recorders silently skip trees whose
+vertex buffer never uploaded (`vb == nullptr -> continue`, no log, no counter)
+— a permanent, level-shaped hole: the deeper tunnels.
+
+**FIX 158:** (a) `kPoolBytes` 384→512 MB (heap free was ~1.6 GB at failure
+time); (b) every hard dk_acquire failure logs loudly (`[pool] dk buffer
+acquire FAILED: ... -- this level data will be MISSING`); (c) tie/tfrag/shrub
+log each never-uploaded tree once (`[dk] ... tree MISSING GPU vertex buffer:
+level/geo/tree`); (d) the [dk] line prints `pool out=N/NMB` so pool fullness is
+visible. Deferred: LoaderStages retrying id-0 buffers (permanent holes today).
+
+**HW test (next NRO deploy):** drive past the first Catacombs tunnel — the
+rest should be there; log should show no `[pool] ... FAILED` during comb, no
+`MISSING GPU vertex buffer` lines. Doc row: JAK3_BRINGUP_TODO.md J19.
+
+**Built:** jak3 NRO `af656fce54a57f91800ef61f9a6d0b8d` (FIX 158, ai-gate
+PASS incl. EL0 audit; host dk tests 24/24 PASS, dk-lint PASS). jak2 NRO not
+rebuilt yet — FIX 158 affects it too, rebuild at the next jak2 test. SD deploy
+is a human step (AGENT_KNOWLEDGE_MAP §12).
+
+## 2026-11-23 (night 3, post-verdict) — FIX 165 dkgl capture-walk perf: empty-bucket skip (AI-assisted)
+
+**Context:** the J18 night-3 mission census named the dkgl capture walk as the
+next perf lever: `capture 6.6-7.2 ms/frame`, of which `dkgl 4.4-4.8` — but the
+top-10 buckets (b402 0.62 / b6 0.58-0.72 / b5 0.27 / b579 0.19 / b357 0.15 …)
+only sum to ~2.4. The missing ~2 ms is per-bucket FIXED cost: jak3 registers
+**322 dkgl buckets** and only ~20 carry data, yet every one paid
+`begin_bucket` + `emit_fixed_state` (~8 command-buffer writes) +
+`dkCmdBufFinishList` + a segment push + the FIX 146 validation walk + the
+renderer's own empty-chain walk.
+
+**Fix (`dkgl_frame.cpp`, FIX 165):** `bucket_chain_inert()` — a bounded walk
+with the same bounds checks as the FIX 146 walker. A chain is PROVABLY inert
+when it reaches the next bucket slot through payload-free tags (`qwc == 0`, no
+REF) whose VIF pairs are all zero: `VifCode(0)` is NOP and every renderer
+action (PC_PORT imms, eye/tex-anim dispatch, ocean/sky/blit captures) is keyed
+on those VIF codes — GL itself would have run the renderer and emitted
+nothing. Inert buckets keep only the stale-segment drop + `draws = 0` stamp
+(eye-barrier accounting unchanged). Never skipped: the SKY buckets (half-res
+snapshot + FIX 134/135 menu detectors act BEFORE render) and jak3
+`TEX_HUD_HUD_ALPHA` (FIX 138 color filter acts AFTER render even on an inert
+chain, matching GL dispatch). `begin_bucket` dirty-flags all state, so every
+non-empty segment re-emits its own prologue — dropping empty segments cannot
+change what the next dkgl segment or an interleaved native pass sees. If real
+"empty" chains turn out to carry nonzero vif quads, the predicate just returns
+false: no behavior change, no win, and the census counter says so.
+
+**Engagement readout:** `empty skip N` appended to the `[dkgl] ocean` census
+line — a mission run should show ~280-300 per frame. Expect `dkgl` ≈ 2.8-3.4
+ms (−1 to −2 render-thread ms/frame → direct fps in the cpu-bound slow
+windows). Watch `dma mismatch 0`, `bad 0` stay flat. Zero visual delta by
+construction. Doc row: JAK3_BRINGUP_TODO.md J20.
+
+**Built:** jak3 NRO `d47a158405e6b604b596bad92c7e7777`, jak2 NRO
+`b82bb7dbd61517eb079b8faa18be50f3` (both ai-gate PASS incl. EL0 audit,
+dk-lint PASS; the file is shared, so both games rebuilt in one pass). SD
+deploy is a human step (AGENT_KNOWLEDGE_MAP §12) — card was not mounted at
+build time.
+
+**Deployed 2026-11-23 (AI-assisted):** both NROs copied to the card, md5
+verified in place; old builds rotated to `jak3.nro.bak-pre-fix165`
+(`baec793f`) / `jak2.nro.bak-pre-fix165` (`0a07eb59`); `sync` done. Probe
+flag state left EXACTLY as the baseline run (merclog/blitprobe are
+event-driven, ~9 lines/s, negligible; `gk_dkdump.txt` frame-4200 kept so the
+next run drops a fresh `dk_replay.golden` for a regression diff).
+
+**Pre-165 baseline (19:47 session, NRO `baec793f`, archived
+`hw-logs/jak3-run-pre-fix165-1947.txt`):** `dkgl` avg **4.23 / max 6.32 ms**
+(36 census samples, gameplay phase), cpu-slow ~38/600 frames per 10 s window,
+world GPU pass 10.4 ms avg. That session had **0 pool acquire failures and
+0 hitches >10 ms** — the two 240/293 ms hitches did NOT reproduce. Verdict
+check for the next run: `empty skip` ≈ 280-300/frame in the `[dkgl] ocean`
+line, `dkgl` ≈ 2.8-3.4 ms, cpu-slow counts down, `dma mismatch 0` / `bad 0`
+flat, frame-4200 golden diff ≈ identical minus the skipped empties.
+
+Night-3 comb mission log recovered from the appended card
+`gk_run_log.txt` (session starting at line 109998, ends `[1327]` with the
+`[pf] idle ... failed allocation` signature) →
+`hw-logs/jak3-run-night3-mission-recovered.txt`. NOTE: the card
+`gk_run_log.txt` is APPENDED across sessions (~28 in the file) — always
+split on `[0.000] session start` before comparing runs.
+
+**FIX 165 HW VERDICT (user run, 2026-11-23 ~20:16 session, NRO `d47a1584`):
+PASS, better than predicted.** Last session (split at line 251737): `dkgl`
+avg **2.16 / max 3.23 ms** (baseline 4.23/6.32, predicted 2.8-3.4),
+`dma mismatch 0` / `bad 0` / no bad-chain lines, empty skips ~
+**303/frame** (first window: 60 frames / 18203), no pool failures, golden
+`dk_replay.golden.txt` regenerated 20:12 for a free future diff. J20 can go
+green; next perf lever is the GPU world pass (J21 candidate).
+
+---
+
+## 2026-11-23 (post-165) — FIX 166: jak3 picture-page persistence + weather-cheat diagnostic (AI-assisted, Cline)
+
+**User reports (same session):** (a) "image settings changes don't work —
+when you change it, it doesn't save"; (b) "the bad weather cheat doesn't
+work i think"; (c) "check again if the language gets changed properly".
+
+**(a) Picture page — root cause found and fixed.** Options → Picture
+(contrast/brightness) was the ONLY options page still using the untouched
+PS2 page (`*picture-options*`, engine/ui/progress/progress-static.gc:409):
+its sliders write straight into `*setting-control*` (raw offsets 0x98c/
+0x990) with no `pc-settings-save` anywhere, and `pc-settings` had no
+contrast/brightness fields at all → reset to 0.5 on every boot. The live
+effect was always fine (blit-displays → `pc-set-brightness-contrast` →
+dk PCRTC shader pass). Fix (FIX 166):
+- `pckernel-impl.gc`: new `pc-settings-jak3` fields `picture-contrast` /
+  `picture-brightness` (float), defaults 0.5/0.5 in `reset-misc`.
+- `pckernel.gc`: parse cases + write lines (strictly sequential parser —
+  reader and writer must ship together; old files without the keys just
+  keep the defaults); `initialize` pushes them into
+  `*setting-control* user-default contrast/brightness` after
+  `load-settings` (user-default propagates to user-target/user-current
+  per frame via `apply-settings`).
+- `progress-static-pc.gc`: new `*picture-options-pc*` scrolling page (two
+  `menu-generic-slider-option`s bound to the pc-settings fields,
+  `pc-settings-save` on confirm, mirroring the sound page).
+- `progress-pc.gc:645`: `picture-options` state now dispatches to the -pc
+  page.
+**Build:** GOAL arm64 `make-group "iso"` 1164 targets 0 errors, GAME.CGO
+`f8c67afc…` → **`fbaf636fd231bb574898bf4885d1e770`**, deterministic
+(rebuild byte-identical). Only GAME.CGO changed (DGOs relinked
+byte-identical; full md5 diff vs card = 1 file).
+**Deployed:** card `data/out/jak3/iso/GAME.CGO` = `fbaf636f…` verified,
+old rotated to `GAME.CGO.bakf8c67afc-pre166`, `._*` purged, `sync`.
+**HW test:** Options → Picture, move both sliders, confirm, reboot →
+values stay; `pc-settings.gc` gains `(picture-contrast …)` /
+`(picture-brightness …)` lines.
+
+**(b) Bad Weather cheat — statically HEALTHY, diagnostic added.** The full
+chain is in the deployed build and re-verified this session: debug-menu
+flag (bit 17/18, `default-menu.gc:3446-7`), FIX 127/128 toggle-persist +
+mutual exclusion, FIX 129-jak3 per-frame mood consumption
+(`mood.gc:1494+`, runs from `update-time-of-day` → `init-weather!` every
+frame), card GAME.CGO matched the tree. Card `pc-settings.gc` shows
+`cheats #x0` and the run log only ONE pc-settings write (t=16.2 s) —
+either the user toggled it back off, or the toggle never visibly changed
+their location. Likely visibility trap: the desert sandstorm and mission
+weather are SCRIPTED (`overide-weather-flag` takes priority in the render
+path) — the cheat only drives the natural cloud/fog/rain system, so test
+in a normal exterior (Haven City). Added a one-shot diagnostic in the
+FIX-129 block (`mood.gc`): `[FIX129] weather cheat state X -> Y` prints
+once per cheat-state change — the next run gives a definitive verdict on
+whether the mood process consumes the toggle.
+**HW test:** Haven City exterior → OpenGOAL Cheats → weather-bad ON →
+storm clouds + rain + lightning within ~1 s; log line `[FIX129] weather
+cheat state 0 -> 1`; OFF → back to normal (`-> 0`), reboot → persists.
+
+**(c) Language — verified working, nothing to fix.** Card settings show
+`game-language 4 / text-language 4 / subtitle-language 4` (Italian,
+persisted); `VAGWAD.ITA` + `4COMMON.TXT` present on the card iso; FIX 156's
+live `(set-language lang)` is in the deployed build and the overlord maps
+`languages[4] = "ITA"`. Expectations: **Speech Language switches live from
+the next spoken line** (FIX 156); **Subtitle Language is live** (read at
+subtitle draw time); **Text Language is restart-only** — upstream
+limitation, ND's own code comment (the on-confirm
+`load-level-text-files` reload "doesn't actually work",
+progress-static-pc.gc:532). If text didn't change mid-session, that is by
+design; it applies on the next boot.
+
+## LFACCAR blackout after "Destroy War Factory Defenses" — borrow-slot overruns, root cause + full audit (AI-assisted, 2026-11-28)
+
+**Symptom:** after the war-factory-defense outro scene the game black-screens forever. `gk_stdout.txt`
+repeats `[klink] FIX 96 object lfaccar|faccar|vehicle-explosion has invalid top-level entry 0x0 (v5, flags 0x27) - skipping exec`
+~1/s (37 retries), `[pf] ... blackout load in progress`, no mission processes ever spawn. FIX 96's guard
+worked as designed - it named the objects; the real cause was in the GOAL-side log all along.
+
+**Root cause (proven, `data/log/jak3.2026-11-28T22-04-38.log` — MsgErr/NOTICE lines go there, NOT to gk_stdout):**
+```
+ERROR: -----> dgo file header faccar #x242b9c0 has overrun heap #x759e30 by 44448 bytes.  This is very bad!
+dkernel: heap overflow
+ERROR: -----> dgo file header vehicle-explosion ... by 67184 bytes ...
+dkernel: unable to malloc 22794 bytes for main-segment
+ERROR: -----> dgo file header lfaccar ... by 50880 bytes ...
+dkernel: unable to malloc 6033 bytes for main-segment
+```
+lfaccar borrows factorya slot0, PS2-sized `#x285` -> int(645*1.2)*1024 = 792576 B, while the ARM64
+LFACCAR.DGO is 1153952 B. The v5 linker streams objects one at a time into the slot; the accumulated
+linked data crosses the slot top on the tail members (faccar-ag, vehicle-explosion-ag, lfaccar-bt -
+the last three `lfaccar.gd` entries), and `jak3_work_v5()` early-returns via those MsgErr paths without
+ever reaching `m_entry = m_object_data + 4` (klink.cpp:457). Entry 0 -> FIX 96 skips exec -> level code
+never runs -> the GOAL load task retries every second -> blackout forever. Same bug class as jak2 FIX 79
+(lkiddoge). Slot formula: `int(value*1.2)*1024` (BORROW_MULT, level.gc:26), carved from the host heap top
+(level.gc:2076-2091); host heap = pages(memory-mode) x 154828.8.
+
+**Fixes (all in `goal_src/jak3/engine/level/level-info.gc`, deployed in GAME.CGO md5 `03e32cbca7e092225fc4bd4c49c755c3` at 23:48 — data-only, NRO unchanged):**
+- factorya slot0 `#x285`->`#x3d0` (792576 -> 1199104 B) - earlier session's fix, this session verified it
+  really is in the deployed 23:03 build AND in the new one; this is the fix for the reported blackout.
+- ctywide slot4 `#x32a`->`#x400` (995328 -> 1257984 B; LCTYBLOW.DGO 1172144) and slot3 `#x30c`->`#x2b2`
+  (958464 -> 847872; largest slot3 user LBLOWCST 809664 + ~38k spare). The Haven City blow-up story
+  mission would have black-screened the same way. Budget: measured ctywide-vis watermark 3776112 of the
+  7741439-byte city-center heap; net carve 3502080 -> 3654144 leaves ~311k own headroom. Slots 0-2 (504 KB)
+  must NOT shrink: ctypesc (537536 raw, ~430k linked) borrows them.
+- precura slot0 `#x258`->`#x276` (737280 -> 774144 B; LMECH.DGO 737904 - over by only 624 bytes).
+- gungame slot0 `#x1b`->`#x50` (32768 -> 98304 B; GUNGAME1/2 left only ~6k of slack).
+
+**Full audit:** every `:borrow-size` array (33) x every borrower - task `:borrow '((host slot level mode))`
+lists (task-control.gc:226 writes `borrow-info[slot]` at runtime), `borrowN` memory modes against their
+master's slot N, and `out/jak3/iso` DGO sizes. Only the above were over/tight. Two calibration facts from
+the hardware logs: a slot holds the LINKED footprint (~0.71-0.85x raw DGO - LPATK.DGO 2460112 raw links to
+~2.04M and fits stadiuma slot0 2236416 fine, stadium missions are proven OK, no fix needed), and
+`NOTICE: loaded X ... at top N` prints the actual heap watermark (lfaccar: top 843456 vs the 792576 slot =
+the 50880 overrun exactly). Raw+margin was still used for the fixes (matches the proven lfaccar criterion).
+
+**Hardware test (one SD trip; also covers the earlier session's fix):**
+1. Replay "Destroy War Factory Defenses" -> after the scene the car-ride mission (lfaccar) must start.
+   Expect NO `[klink] FIX 96` lines in gk_stdout and no `overrun heap` in `data/log/jak3.*.log`.
+2. Later sessions: the Haven City blow-up mission (lctyblow), any precursor-robot mission (lmech),
+   gun-game minigames.
+Rollback: revert the three commented slot edits in level-info.gc, re-run
+`./build-host/goalc/goalc --game jak3 --instruction-set arm64 --cmd '(make-group "iso")'`
+(incremental, ~13 s) and redeploy GAME.CGO; the previous md5 was `c805a0ad041696372cffbaf5d70a0687`
+(only the lfaccar fix, also rebuildable). NRO is unaffected either way.
+

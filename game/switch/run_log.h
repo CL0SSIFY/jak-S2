@@ -147,6 +147,17 @@ inline void switch_set_diag_enabled(bool enabled) {
   } while (0)
 
 /*!
+ * FIX 155 (AI-assisted; Switch 2 fork port): with sdmc:/gk_sync_log.txt on the card EVERY
+ * line is forensic (written + fsync'd at once). A whole-console power-off otherwise loses the
+ * last ~2 s of buffered lines, which is the part that matters. Costs ~6 ms per line (FIX 40),
+ * so it is opt-in. Checked once per session.
+ */
+inline bool switch_run_log_sync_every_line() {
+  static const bool s_on = access("sdmc:/gk_sync_log.txt", F_OK) == 0;
+  return s_on;
+}
+
+/*!
  * FIX 40 -- THE TELEMETRY WAS THE STUTTER. (AI-assisted)
  *
  * Every line written here cost about 6 ms on the console. That is not a guess; the
@@ -175,17 +186,6 @@ inline void switch_set_diag_enabled(bool enabled) {
  * exits, fatal paths - still flush immediately and still wait for the lock, because for
  * those an unflushed line is a lost clue.
  */
-/*!
- * Switch 2 bring-up (AI-assisted): sdmc:/gk_sync_log.txt makes EVERY line forensic
- * (written + fsync'd at once). A whole-console power-off (Jak 2's first launch on S2)
- * otherwise loses the last ~2 s of buffered lines, which is the part that matters.
- * Costs ~6 ms per line (FIX 40), so it is opt-in. Checked once per session.
- */
-inline bool switch_run_log_sync_every_line() {
-  static const bool s_on = access("sdmc:/gk_sync_log.txt", F_OK) == 0;
-  return s_on;
-}
-
 inline void switch_run_log_flush_locked(int& fd, char* pending, int& len, long long ms) {
   if (len <= 0) {
     return;

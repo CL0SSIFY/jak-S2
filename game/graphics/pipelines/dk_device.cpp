@@ -20,7 +20,7 @@
 #include <string.h>
 #include <switch.h>
 #include <unistd.h>
-#include <algorithm>  // std::min (clamp_to_fb)
+#include <algorithm>  // std::min (clamp_to_fb, FIX 155)
 #include <atomic>  // frame grab: s_grabRequest (combo -> present path)
 #include "dksh/splash_vert.h"
 #include "dksh/splash_frag.h"
@@ -166,7 +166,16 @@ static_assert(kOffDkglSamplers % DK_SAMPLER_DESCRIPTOR_ALIGNMENT == 0, "dkgl sam
 // T54: 8 -> 128 MB. T57: 128 -> 384 MB -- the T55 hardware run filled 128 MB with common +
 // 2 levels (6 failed allocations at the beach prefetch); jak1 keeps up to 4 levels live.
 // Heap free was ~2.5 GB in that run. 0x18000000 is a DK_MEMBLOCK_ALIGNMENT multiple.
-constexpr uint32_t kPoolBytes = 384 * 1024 * 1024;  // T57: 384 MB = 1536 x 256 KB size classes
+// FIX 158: 384 -> 512 MB -- the jak3 comb (Catacombs) mission streams comba..combx (7 area
+// files) on top of the wasteland + city + common data, and the 2026-11-23 gk_run_log shows
+// 31 hard dk_acquire failures in the first 45 s of the mission (t=531..571, pool fail
+// counter, no reclaim victim: every loaded level was active/desired). Every failure is a
+// tie/shrub/tfrag vertex buffer that NEVER uploads (id 0 = "skip the upload", FIX 33
+// contract; the loader stages never retry), so its trees are silently skipped by the native
+// recorders -- the deeper Catacombs tunnels are simply missing ("tunnel disappears after
+// the first one", user report). Heap free at that moment was ~1.6 GB, so +128 MB is safe.
+// 0x20000000 is a DK_MEMBLOCK_ALIGNMENT multiple.
+constexpr uint32_t kPoolBytes = 512 * 1024 * 1024;  // FIX 158: 512 MB = 2048 x 256 KB size classes
   // T05: one memblock for shader code, sized to fit both splash shaders with room to
   // spare. A .dksh's code section is small (the control stays in its static embedding).
   constexpr uint32_t kCodePool = 64 * 1024;
@@ -287,10 +296,12 @@ uint32_t align_up(uint32_t v, uint32_t a) {
 
 void dk_debug_cb(void*, const char* context, DkResult result, const char* message) {
   // deko3d calls this on API misuse/failure; the log line is the diagnostic.
-  // "FATAL" makes a non-success line forensic (written to the card at once): with the debug
-  // drako3d (SWITCH2_DK_DEBUG) an error comes through here right before the abort.
-  switch_run_logf("[dk] debug%s ctx=%s result=%d msg=%s", result != DkResult_Success ? " FATAL" : "",
-                  context ? context : "?", (int)result, message ? message : "?");
+  // FIX 155 (AI-assisted; Switch 2 fork port): a failed call is marked "FATAL", which run_log
+  // treats as forensic (written + fsync'd at once) -- an error that leads to an abort has to be
+  // on the card even if nothing else runs afterwards.
+  switch_run_logf("[dk] debug%s ctx=%s result=%d msg=%s",
+                  result != DkResult_Success ? " FATAL" : "", context ? context : "?",
+                  (int)result, message ? message : "?");
 }
 
 //! Switch 2 (AI-assisted): drako3d's default queue command memory (64 KB = 16 fence slices of
@@ -613,12 +624,13 @@ void shutdown() {
   s_up = false;
 }
 
-// Colour layout flags picked in init() (compression on/off); resize() reuses them.
+// FIX 155 (AI-assisted; Switch 2 fork port): colour layout flags picked in init() (compression
+// on/off); resize() reuses them.
 static uint32_t s_fbLayoutFlags = 0;
 
 // Swapchain colour + Z24S8 depth layouts for a w x h frame (T60 depth: deko3d Example04 flags).
-static void make_fb_layouts(int w, int h, DkImageLayout* fb, uint32_t* fbSize, DkImageLayout* depth,
-                     uint32_t* depthSize) {
+static void make_fb_layouts(int w, int h, DkImageLayout* fb, uint32_t* fbSize,
+                            DkImageLayout* depth, uint32_t* depthSize) {
   DkImageLayoutMaker lm;
   dkImageLayoutMakerDefaults(&lm, s_dev);
   lm.flags = s_fbLayoutFlags;
@@ -682,7 +694,7 @@ bool init(int fb_width, int fb_height) {
     }
     switch_run_logf("[dk] frame target compression %s", no_comp ? "OFF (gk_dk_nofbcomp.txt)" : "ON");
   }
-  s_fbLayoutFlags = lm.flags;
+  s_fbLayoutFlags = lm.flags;  // FIX 155: resize() rebuilds with the flags picked here
   DkImageLayout fbLayout, depthLayout;
   uint32_t fbSize = 0, depthSize = 0;
   make_fb_layouts(fb_width, fb_height, &fbLayout, &fbSize, &depthLayout, &depthSize);
@@ -726,8 +738,9 @@ bool init(int fb_width, int fb_height) {
   } else {
     switch_run_logf("[dk] ubo ring UNUSABLE (init failed) — continuing without UBO ring");
   }
-  // T21/T57: a dedicated 384 MB deko3d memblock for the P2.3 level-data buffer pool. Same maker/flags
-  // as s_dataMem (CpuUncached|GpuCached); make_block adds it to the s_pool_bytes accounting. Inert:
+  // T21/T57: a dedicated deko3d memblock for the P2.3 level-data buffer pool (512 MB since
+  // FIX 158; was 384 MB T57). Same maker/flags as s_dataMem (CpuUncached|GpuCached);
+  // make_block adds it to the s_pool_bytes accounting. Inert:
   // nothing acquires yet (the first consumer is a P3 renderer). A failed memblock is not fatal --
   // we log it, leave s_poolMem null, and continue (the game still boots and draws the splash).
   s_poolMem = make_block(kPoolBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "bufferpool");
@@ -1305,16 +1318,20 @@ void rebind_frame_target() {
   dkCmdBufSetScissors(s_cmd, 0, &sc, 1);
 }
 
-// Switch 2 (AI-assisted): keep a frame-copy source rect inside the current swapchain image.
-// Run 11: right after a 4K -> 1440p resize, Jak 2's BlitDisplays still asked for a 3840x2160
-// source; reading past the smaller image faulted the GPU (drako3d DkResult_Fail, 0x367).
-// False = nothing left to copy.
-bool clamp_to_fb(DkImageRect* r) {
-  if (r->x >= (uint32_t)s_fb_w || r->y >= (uint32_t)s_fb_h) {
-    return false;
+// FIX 155 (AI-assisted; Switch 2 fork port): keep a frame-copy source rect inside the current
+// swapchain image. A caller that still asks for the previous frame size right after a resize
+// would read past the smaller image and fault the GPU (Switch 2 fork run 11). False = nothing
+// left to copy. A rect with a negative origin is not a stale-size rect: passed through as before.
+static bool clamp_to_fb(DkImageRect* r) {
+  const int32_t fb_w = s_fb_w, fb_h = s_fb_h;
+  if (r->x >= fb_w || r->y >= fb_h) {
+    return false;  // entirely outside
   }
-  r->width = std::min<uint32_t>(r->width, (uint32_t)s_fb_w - r->x);
-  r->height = std::min<uint32_t>(r->height, (uint32_t)s_fb_h - r->y);
+  if (r->x < 0 || r->y < 0) {
+    return true;
+  }
+  r->width = std::min<uint32_t>(r->width, (uint32_t)(fb_w - r->x));
+  r->height = std::min<uint32_t>(r->height, (uint32_t)(fb_h - r->y));
   return r->width > 0 && r->height > 0;
 }
 
@@ -1365,6 +1382,8 @@ void blit_prev_frame_to(const DkImageView* dst, const DkImageRect* src_rect,
   dkCmdBufBarrier(s_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
 }
 
+// ---- live resize (FIX 155) ---------------------------------------------------------
+
 int fb_width() {
   return s_fb_w;
 }
@@ -1373,20 +1392,15 @@ int fb_height() {
   return s_fb_h;
 }
 
-bool resize(int w, int h) {
-  if (!s_up || w <= 0 || h <= 0 || (w == s_fb_w && h == s_fb_h)) {
-    return s_up;
+// Both queues must be idle. Takes the swapchain off the window before its images' memory
+// goes away (dkSwapchainDestroy is nwindowReleaseBuffers in deko3d 0.5.0; drako3d's
+// ~Swapchain also waits for the releases) and keeps the s_pool_bytes telemetry honest
+// (shutdown() zeroes it as a whole). Switch 2: the present-flip image goes with them.
+static void destroy_frame_targets() {
+  if (s_swap) {
+    dkSwapchainDestroy(s_swap);
+    s_swap = nullptr;
   }
-  const u64 t0 = armGetSystemTick();
-  // Switch 2 dock/undock (AI-assisted): nothing may still read or write the old images.
-  dkQueueWaitIdle(s_queue);
-  if (s_upQueue) {
-    dkQueueWaitIdle(s_upQueue);
-  }
-  // drako3d's swapchain destructor takes its image off the display and waits for the
-  // releases before the memory goes away (ampere/dk_swapchain.cpp ~Swapchain).
-  dkSwapchainDestroy(s_swap);
-  s_swap = nullptr;
   DkMemBlock* blocks[] = {&s_fbMem, &s_depthMem, &s_flipMem};
   for (DkMemBlock* b : blocks) {
     if (*b) {
@@ -1398,15 +1412,20 @@ bool resize(int w, int h) {
   s_have_depth = false;
   s_have_flip = false;
   s_prevImg = -1;  // the pause backdrop must not copy from a freed image
+}
 
+// Builds the swapchain colour images, the depth buffer and the swapchain for the CURRENT
+// s_fb_w x s_fb_h, in the same order as init(). False = nothing to present into (the caller
+// unwinds with destroy_frame_targets()).
+static bool rebuild_frame_targets() {
   DkImageLayout fbLayout, depthLayout;
   uint32_t fbSize = 0, depthSize = 0;
-  make_fb_layouts(w, h, &fbLayout, &fbSize, &depthLayout, &depthSize);
-  s_fbMem = make_block(kSwapImages * fbSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "fb");
+  make_fb_layouts(s_fb_w, s_fb_h, &fbLayout, &fbSize, &depthLayout, &depthSize);
+  s_fbMem = make_block(kSwapImages * fbSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                       "fb");
   if (!s_fbMem) {
-    // Nothing to present into: the renderer cannot continue (same outcome as a failed init).
-    switch_run_logf("[dk] resize %dx%d FAILED: fb memblock (%u KB)", w, h, kSwapImages * fbSize / 1024);
-    s_up = false;
+    switch_run_logf("[dk] resize %dx%d FAILED: fb memblock (%u KB)", s_fb_w, s_fb_h,
+                    kSwapImages * fbSize / 1024);
     return false;
   }
   DkImage const* swapImgs[kSwapImages];
@@ -1421,26 +1440,59 @@ bool resize(int w, int h) {
     s_have_flip = true;
   }
 #endif
+  // T60: not fatal when it fails -- only the tfrag world pass needs it.
+
   s_depthMem = make_block(depthSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "depth");
   if (s_depthMem) {
     dkImageInitialize(&s_depth, &depthLayout, s_depthMem, 0);
     s_have_depth = true;
   }
+  // Same as init(): the default native window is ours (SDL video is never initialized).
   NWindow* win = nwindowGetDefault();
-  nwindowSetDimensions(win, (u32)w, (u32)h);
+  nwindowSetDimensions(win, (u32)s_fb_w, (u32)s_fb_h);
   DkSwapchainMaker sm;
   dkSwapchainMakerDefaults(&sm, s_dev, win, swapImgs, kSwapImages);
   s_swap = dkSwapchainCreate(&sm);
   if (!s_swap) {
-    switch_run_logf("[dk] resize %dx%d FAILED: dkSwapchainCreate", w, h);
-    s_up = false;
+    switch_run_logf("[dk] resize %dx%d FAILED: dkSwapchainCreate", s_fb_w, s_fb_h);
     return false;
   }
-  switch_run_logf("[dk] resized %dx%d -> %dx%d (flip %d depth %d), %.1f ms", s_fb_w, s_fb_h, w, h,
-                  (int)s_have_flip, (int)s_have_depth, ms_since(t0));
+  return true;
+}
+
+bool resize(int w, int h) {
+  if (!s_up || w <= 0 || h <= 0 || (w == s_fb_w && h == s_fb_h)) {
+    return s_up;
+  }
+  const u64 t0 = armGetSystemTick();
+  const int old_w = s_fb_w, old_h = s_fb_h;
+  // Nothing may still read or write the old images: wait for every submitted list first.
+  dkQueueWaitIdle(s_queue);
+  if (s_upQueue) {
+    dkQueueWaitIdle(s_upQueue);
+  }
+  destroy_frame_targets();
   s_fb_w = w;
   s_fb_h = h;
-  return true;
+  if (rebuild_frame_targets()) {
+    switch_run_logf("[dk] resized %dx%d -> %dx%d (flip %d depth %d), %.1f ms", old_w, old_h, w,
+                    h, (int)s_have_flip, (int)s_have_depth, ms_since(t0));
+    return true;
+  }
+  // Could not build the new size (out of memory, the window refused it): the old one is known
+  // good, so go back to it instead of leaving nothing to present into.
+  destroy_frame_targets();
+  s_fb_w = old_w;
+  s_fb_h = old_h;
+  if (rebuild_frame_targets()) {
+    switch_run_logf("[dk] resize to %dx%d FAILED, restored %dx%d, %.1f ms", w, h, old_w, old_h,
+                    ms_since(t0));
+    return true;
+  }
+  switch_run_logf("[dk] resize to %dx%d FAILED and %dx%d could not be restored: renderer down", w,
+                  h, old_w, old_h);
+  s_up = false;
+  return false;
 }
 
 void gpu_mark(int i) {

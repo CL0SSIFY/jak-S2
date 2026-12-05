@@ -48,6 +48,7 @@
 #include "game/graphics/deko3d_renderer/SkyDk.h"           // T88: jak1 sky CPU blend
 #include "game/graphics/deko3d_renderer/dk_ocean_driver.h"  // T95: jak1 ocean
 #include "game/graphics/deko3d_renderer/dkgl/dkgl_frame.h"  // T107: GL ocean through dkgl
+#include "game/graphics/deko3d_renderer/dkgl/dkgl_state.h"  // FIX 155: set_drop_dk_images
 // FIX 121: dkgl_state.h declaration, kept local like TextureAnimator.cpp does.
 namespace dkgl {
 void set_int_attrib_draws(bool on);
@@ -162,6 +163,21 @@ bool dk_pass_on(GameVersion version, const char* file) {
 
 bool dkload_present() {
   return dk_pass_on(g_game_version, "gk_dkload.txt");
+}
+
+// FIX 155 (AI-assisted; Switch 1 subset of the Switch 2 fork's dock/undock resize, plan P1.2b):
+// while ON, DkDisplay::render() follows the operation mode live -- handheld 1280x720, docked
+// 1920x1080 (the FIX 73c sizes) -- instead of keeping the swapchain at its boot size (720p
+// upscaled on a TV, or 1080p rendered and downscaled in handheld). Opt-in until it has been
+// verified on hardware: sdmc:/switch/<game>/gk_dk_resize.txt. Read once in dk_make_display
+// (main thread, before the game threads exist: fsdev is not thread-safe).
+static bool s_live_resize = false;
+
+[[maybe_unused]] static bool live_resize_requested() {
+  char path[96];
+  snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_dk_resize.txt",
+           game_version_names[g_game_version]);
+  return access(path, F_OK) == 0;
 }
 
 // T60 (AI-assisted): OPT-IN P3 tfrag world pass, only with sdmc:/switch/jak1/gk_dktfrag.txt
@@ -1058,6 +1074,20 @@ void dk_loader_start() {
       snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_nosprite.txt",
                game_version_names[g_game_version]);
       s_dk_jak3_sprite = access(path, F_OK) != 0;  // record_world checks the shaders
+      if (s_dk_jak3_sprite) {
+        // #17 (AI-assisted): near-camera sprite fade for the jak3 Wasteland dust
+        // (bucket 570 stacks screen-sized blended quads, 4.5 ms/frame in the gpu
+        // profiler). jak1 arms this in its own init; jak3 needs it for the dust.
+        // The fade itself (mode-1 and now mode-3 3D billboards, plus the early-Z
+        // pre-pass which reuses sprite3.vert) is in sprite3.vert.glsl; this only
+        // arms it. gk_dk_nospritefade.txt = off (A/B on HW).
+        snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_dk_nospritefade.txt",
+                 game_version_names[g_game_version]);
+        const bool sprite_fade = access(path, F_OK) != 0;
+        dksprite::set_near_fade(sprite_fade ? 1.0f : 0.f);
+        switch_run_logf("[dk] jak3 sprite near fade %s",
+                        sprite_fade ? "ON" : "OFF (gk_dk_nospritefade.txt)");
+      }
       dkdev::set_world_recorder(record_jak3_dkgl);
       switch_run_logf("[dk] jak3 dkgl world ON (%d buckets, native world %s, gpu profiler %s, "
                       "particles %s)",
@@ -1143,10 +1173,10 @@ class DkDisplay : public GfxDisplay {
   bool m_seen_chain = false;
   unsigned m_swap_interval = ~0u;  // force the first frame to apply it
   unsigned m_frames_since_caps = 0;  // poll_display_caps() cadence
-  int m_opmode = -1;  // Switch 2: last operation mode seen (dock/undock -> resize)
   unsigned m_frames_since_res = 0;  // docked resolution re-check cadence
   int m_max_docked_h = 0;  // largest docked default resolution seen this session
   int m_op_mode = -1;             // docked/handheld state for P1.2b change logging (T09)
+  int m_opmode = -1;              // FIX 155: last operation mode seen by the live-resize check
   bool m_focused = true;          // pause present while out of focus (T10 / P1.2b)
 
   struct Stats {
@@ -1227,8 +1257,8 @@ void DkDisplay::process_events() {
   }
   const int mode = dkdev::operation_mode();
   if (mode != m_op_mode) {
-    switch_run_logf("[dk] operation mode: %s",
-                    mode ? "docked" : "handheld");
+    switch_run_logf("[dk] operation mode: %s (live resize %s)", mode ? "docked" : "handheld",
+                    s_live_resize ? "on" : "off: swapchain stays at its boot size");
     m_op_mode = mode;
   }
 }
@@ -1271,22 +1301,28 @@ void DkDisplay::render() {
   m_display_manager->process_ee_events();
   m_input_manager->process_ee_events();
   m_display_manager->set_game_size(Gfx::g_global_settings.lbox_w, Gfx::g_global_settings.lbox_h);
-#if defined(__SWITCH2__)
-  // Switch 2 (AI-assisted, user request): follow dock/undock live. Docked runs at the TV's
-  // resolution (higher clocks there), handheld at 1080p. Replaces FIX 73c's "decided once at
-  // launch" on S2. Done here, before anything of this frame is recorded, so the whole frame
-  // (native passes + dkgl viewport via set_frame_size) uses the new size.
-  {
+  // FIX 155 (AI-assisted): follow dock/undock live (opt-in on Switch 1, see s_live_resize;
+  // always on for Switch 2, user request). Done here, before anything of this frame is
+  // recorded, so the whole frame -- native passes + the dkgl viewport via set_frame_size --
+  // uses the new size. dkdev::resize() idles the GPU first, so this runs strictly between
+  // frames. The first frame only records the mode: init already sized the swapchain for it.
+  // Switch 2: docked runs at the TV's resolution (higher clocks there), handheld at 1080p.
+  if (s_live_resize) {
     const int opmode = dkdev::operation_mode();  // 1 = docked, 0 = handheld
+    const bool first = m_opmode < 0;
     const bool mode_changed = opmode != m_opmode;
-    const bool first = m_opmode < 0;  // init already sized the swapchain for this mode
     m_opmode = opmode;
+#if defined(__SWITCH2__)
     // Run 9: right after docking the system still reported the handheld default resolution
     // (Jak 2 docked -> target 1920x1080 on a 4K TV). So while docked, re-check about once a
     // second as well; that also follows a TV resolution change. One applet IPC per second.
     const bool recheck = opmode == 1 && (++m_frames_since_res % 60) == 0;
+#else
+    const bool recheck = false;
+#endif
     if (!first && (mode_changed || recheck)) {
       auto size = switch_platform::get_display_size_for_operation_mode();
+#if defined(__SWITCH2__)
       // User rule (2026-11-18, "option 3"): docked 60 fps = the TV's resolution (4K60); docked
       // 100/120 fps = 2560x1440 when the display can do 1440p. Switch 2 outputs 120 Hz only at
       // 1080p/1440p: with the console's TV setting on 1440p that is native 1440p120, on Automatic
@@ -1298,25 +1334,28 @@ void DkDisplay::render() {
         m_max_docked_h = size.h;
       }
       const bool can_1440 = m_max_docked_h >= kHighFpsH || dkdev::display_buffer_max_level() >= 2;
-      if (opmode == 1 && effective_target_fps() > 61 && can_1440 &&
-          size.h != kHighFpsH) {
+      if (opmode == 1 && effective_target_fps() > 61 && can_1440 && size.h != kHighFpsH) {
         size = {kHighFpsH * 16 / 9, kHighFpsH};
       }
-      if (mode_changed || size.w != dkdev::fb_width() || size.h != dkdev::fb_height()) {
-        switch_run_logf("[dk] %s -> %s, target %dx%d", mode_changed ? "operation mode" : "docked resolution",
-                        opmode == 1 ? "docked" : "handheld", size.w, size.h);
+#endif
+      if (size.w != dkdev::fb_width() || size.h != dkdev::fb_height()) {
+        switch_run_logf("[dk] live resize: %s%s -> target %dx%d",
+                        opmode == 1 ? "docked" : "handheld",
+                        mode_changed ? "" : " (resolution re-check)", size.w, size.h);
+        // fb_width()/fb_height() = what was really built (resize() restores the previous size
+        // when the new one cannot be).
         if (dkdev::resize(size.w, size.h)) {
           // dkgl records this frame's lists BEFORE present_frame() hands it the size, so tell
-          // it now (run 11: Jak 2 BlitDisplays used the old 4K size one frame -> GPU fault).
-          dkgl::set_frame_size(size.w, size.h);
-          switch_platform::set_created_window_size(size.w, size.h);
-          m_display_manager->set_native_window(size.w, size.h);
-          m_swap_interval = ~0u;  // re-apply vsync / 120 Hz request on the new swapchain
+          // it now (S2 run 11: Jak 2 BlitDisplays used the old 4K size one frame -> GPU fault).
+          const int w = dkdev::fb_width(), h = dkdev::fb_height();
+          dkgl::set_frame_size(w, h);
+          switch_platform::set_created_window_size(w, h);
+          m_display_manager->set_native_window(w, h);
+          m_swap_interval = ~0u;  // re-apply vsync (S2: the 120 Hz request) on the new swapchain
         }
       }
     }
   }
-#endif
 
   if (SplashScreen && DiskBoot && !m_splash_done) {
     init_splash();
@@ -1821,8 +1860,11 @@ void DkDisplay::render() {
       // pool: P2.3 BufferPool (T21); null when dk_device never carved its region.
       size_t pos = strlen(tel);
       if (pool != nullptr) {
-        snprintf(tel + pos, sizeof(tel) - pos, "pool out=%u pooled=%u fail=%d | ",
-                 pool->outstanding(), pool->pooled_chunks(), pool->failed_allocations());
+        // FIX 158: added the live MB -- the chunk count alone hid how full the 512 MB
+        // region actually was when the Catacombs tunnels went missing.
+        snprintf(tel + pos, sizeof(tel) - pos, "pool out=%u/%uMB pooled=%u fail=%d | ",
+                 pool->outstanding(), (unsigned)(pool->outstanding_bytes() >> 20),
+                 pool->pooled_chunks(), pool->failed_allocations());
       } else {
         snprintf(tel + pos, sizeof(tel) - pos, "pool - | ");
       }
@@ -1864,6 +1906,17 @@ std::shared_ptr<GfxDisplay> dk_make_display(int /*width*/,
   if (!dkdev::init(size.w, size.h)) {
     return nullptr;  // Gfx::Init falls back to OpenGL
   }
+  // FIX 155 (AI-assisted): opt-in live dock/undock resize (see s_live_resize). Decided here, on
+  // the main thread before any game thread exists.
+#if defined(__SWITCH2__)
+  // Switch 2: always on (hardware-tested runs 9-15, user request).
+  s_live_resize = true;
+#else
+  s_live_resize = live_resize_requested();
+#endif
+  dkgl::set_drop_dk_images(s_live_resize);  // frame-sized render targets must not leak per resize
+  switch_run_logf("[dk] live resize %s",
+                  s_live_resize ? "ON (gk_dk_resize.txt or Switch 2)" : "off (gk_dk_resize.txt enables it)");
   switch_platform::set_created_window_size(size.w, size.h);
   auto display = std::make_shared<DkDisplay>(is_main);
   display->get_display_manager()->set_native_window(size.w, size.h);

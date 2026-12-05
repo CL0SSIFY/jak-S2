@@ -8,11 +8,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #if defined(__SWITCH__)
 #include <unistd.h>
 #endif
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/dma/dma_chain_read.h"
@@ -109,13 +112,33 @@ struct TreeIdxCache {
   uint64_t load_id = ~0ull;
   std::vector<u32> sorted;  // strips regrouped by chunk, each strip ends with a restart index
   std::vector<std::vector<ShrubChunk>> chunks;  // per draw
+  // FIX 164 (AI-assisted, Switch perf): the chunk build is resumable at draw
+  // granularity so a streamed-in tree can never hitch the frame (it used to cost
+  // 20-73 ms inline in build_frame in the wasteland, the max-frame spikes). An
+  // unfinished build keeps load_id unset, so the tree is skipped until it finishes.
+  uint64_t build_load_id = ~0ull;
+  size_t built_draws = 0;
+  double build_ms = 0.0;
 };
 constexpr uint32_t kChunkIdx = 600;
 constexpr u32 kRestart = 0xFFFFFFFFu;
+// FIX 164: per-frame CPU budget (ms) for resumable chunk builds, shared by all trees.
+constexpr double kShrubBuildBudgetMs = 2.5;
 
 bool shrub_cull_enabled() {
 #if defined(__SWITCH__)
   static const bool s_on = access("sdmc:/gk_noshrubcull.txt", F_OK) != 0;
+  return s_on;
+#else
+  return true;
+#endif
+}
+
+// #b (AI-assisted, Switch perf): distance/fog cull on top of the frustum cull.
+// sdmc:/gk_noshrubdistcull.txt draws every frustum-visible chunk (A/B on HW).
+bool shrub_dist_cull_enabled() {
+#if defined(__SWITCH__)
+  static const bool s_on = access("sdmc:/gk_noshrubdistcull.txt", F_OK) != 0;
   return s_on;
 #else
   return true;
@@ -134,18 +157,34 @@ uint32_t morton3(uint32_t x, uint32_t y, uint32_t z) {
   return spread(x) | (spread(y) << 1) | (spread(z) << 2);
 }
 
-void build_shrub_chunks(const tfrag3::ShrubTree& tree, TreeIdxCache* out) {
+// FIX 164 (AI-assisted, Switch perf): the chunk sort used to run all at once the first
+// time a streamed-in tree was seen -- 20-73 ms inline in build_frame in the wasteland
+// (the max-frame spikes while driving). Same chunking as before, but resumable at draw
+// granularity under a per-frame budget shared by every tree: an unfinished build leaves
+// load_id unset, the tree stays invisible a few frames, and no frame eats the whole sort.
+bool build_shrub_chunks_step(const tfrag3::ShrubTree& tree,
+                             uint64_t load_id,
+                             TreeIdxCache* out,
+                             double budget_ms,
+                             double* spent_ms) {
+  if (out->build_load_id != load_id || out->chunks.size() != tree.static_draws.size()) {
+    out->build_load_id = load_id;
+    out->built_draws = 0;
+    out->build_ms = 0.0;
+    out->sorted.clear();
+    out->sorted.reserve(tree.indices.size() + tree.indices.size() / 8);
+    out->chunks.assign(tree.static_draws.size(), {});
+  }
   struct Strip {
     uint32_t start, len;
     float mn[3], mx[3];
     uint32_t key;
   };
   const auto& verts = tree.unpacked.vertices;
-  out->sorted.clear();
-  out->chunks.assign(tree.static_draws.size(), {});
-  out->sorted.reserve(tree.indices.size() + tree.indices.size() / 8);
   std::vector<Strip> strips;
-  for (size_t di = 0; di < tree.static_draws.size(); di++) {
+  const auto t0 = std::chrono::steady_clock::now();
+  while (out->built_draws < tree.static_draws.size()) {
+    const size_t di = out->built_draws;
     const auto& d = tree.static_draws[di];
     const u32* in = tree.indices.data() + d.first_index_index;
     const uint32_t n = d.num_indices;
@@ -222,7 +261,22 @@ void build_shrub_chunks(const tfrag3::ShrubTree& tree, TreeIdxCache* out) {
       c.sphere = math::Vector4f(cx, cy, cz, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz) * 1.02f + 16.f);
       dc.push_back(c);
     }
+    out->built_draws++;
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    if (ms >= budget_ms && out->built_draws < tree.static_draws.size()) {
+      out->build_ms += ms;
+      *spent_ms = ms;
+      return false;  // budget used: finish on a later frame, the tree stays invisible
+    }
   }
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  out->build_ms += ms;
+  *spent_ms = ms;
+  return true;
 }
 std::unordered_map<const void*, TreeIdxCache> s_tree_idx;
 IdxSlot s_idx[kIdxSlots];
@@ -346,6 +400,20 @@ const dktf::FrameDraws& frame_draws() {
   return s_frame;
 }
 
+// FIX 158: a shrub tree whose GPU vertex buffer never uploaded (loader pool acquire
+// failed at stage time; id 0 is never retried) is skipped silently forever. Log each
+// missing tree ONCE per session, like the tie/tfrag paths.
+static void log_missing_vb(const char* level, size_t t) {
+  static std::unordered_set<std::string> s_logged;
+  char key[96];
+  snprintf(key, sizeof(key), "shrub:%s:%zu", level, t);
+  if (s_logged.insert(key).second) {
+    switch_run_logf("[dk] shrub tree MISSING GPU vertex buffer: level '%s' tree %zu"
+                    " -- never uploaded (pool full at load, FIX 158 log)",
+                    level, (unsigned)t);
+  }
+}
+
 void build_frame(Loader* loader) {
   // same as TieDk: record_list fogs with f.fog_rgba, taken from tfrag (built first) (AI-assisted)
   memcpy(s_frame.fog_rgba, dktf::frame_draws().fog_rgba, 4);
@@ -363,6 +431,9 @@ void build_frame(Loader* loader) {
   }
   s_build++;
   IdxSlot* ring = ring_begin();
+  // FIX 164: every first-seen tree this frame draws from this shared build budget; once
+  // it is spent, still-unbuilt trees just wait a frame (no hitch, no 20-73 ms spike).
+  double build_budget = kShrubBuildBudgetMs;
   static std::vector<std::pair<int, int>> groups;
   static std::vector<u32> idx;
 
@@ -385,11 +456,38 @@ void build_frame(Loader* loader) {
     cp.fog = cam.fog;
     s_frame.cams.push_back(cp);
 
+    // #b (AI-assisted, Switch perf): distance/fog cull inputs, same math as
+    // shrub.vert. A vertex's fogginess saturates (max fog) exactly when
+    // f = W + hvdf_off.w <= fog_min, with W = pc_camera w-row applied to
+    // (position - cam_trans) -- f is affine, so the NEAREST vertex of a chunk
+    // decides and the bounding sphere bounds it precisely. A fully-fogged chunk
+    // can only paint solid fog_color, like the fully-fogged tfrag/tie that still
+    // draw, so skipping it is invisible unless the level's fog never saturates:
+    // the fog_min <= 8 guard (>= 97% mix) keeps no-fog levels drawing everything.
+    const float fw0 = cp.pc_camera[0].w();
+    const float fw1 = cp.pc_camera[1].w();
+    const float fw2 = cp.pc_camera[2].w();
+    const float fw3 = cp.pc_camera[3].w();
+    const float grad_w = std::sqrt(fw0 * fw0 + fw1 * fw1 + fw2 * fw2);
+    const float fog_min = cp.fog.y();
+    const float hvdf_w = cp.hvdf_off.w();
+    const bool fog_cull = s_jak2_style && shrub_cull_enabled() && shrub_dist_cull_enabled() &&
+                          fog_min <= 8.f && grad_w > 1e-6f;
+    static float s_logged_fog = -1e30f;
+    if (fog_cull && fog_min != s_logged_fog) {
+      switch_run_logf("[dk] shrub fog cull ON (fog_min %.0f, fog_off %.0f, grad %.3f)",
+                      fog_min, hvdf_w, grad_w);
+      s_logged_fog = fog_min;
+    }
+
     const auto& trees = ld->level->shrub_trees;
     for (size_t t = 0; t < trees.size() && t < ld->shrub_vertex_data.size(); t++) {
       const auto& tree = trees[t];
       const dkpool::PoolBuffer* vb = dk_loader_buffer_find(ld->shrub_vertex_data[t]);
       if (vb == nullptr || tree.indices.empty()) {
+        if (vb == nullptr && !tree.indices.empty()) {
+          log_missing_vb(s_cap[b].pc.level_name, t);
+        }
         continue;
       }
       const uint32_t tod = tod_for(ld, tree, cam.itimes);
@@ -398,18 +496,19 @@ void build_frame(Loader* loader) {
       }
       TreeIdxCache& ic = s_tree_idx[&tree];
       if (ic.load_id != ld->load_id || ic.chunks.size() != tree.static_draws.size()) {
-        const auto t0 = std::chrono::steady_clock::now();
-        build_shrub_chunks(tree, &ic);
+        double spent = 0.0;
+        const bool built = build_shrub_chunks_step(tree, ld->load_id, &ic, build_budget, &spent);
+        build_budget -= spent;
+        if (!built) {
+          continue;  // FIX 164: invisible until the build finishes (a few frames), no hitch
+        }
         ic.load_id = ld->load_id;
         size_t nch = 0;
         for (const auto& dc : ic.chunks) {
           nch += dc.size();
         }
         switch_run_logf("[dk] shrub chunks: %zu draws, %zu chunks, %zu idx, built in %.1f ms",
-                        tree.static_draws.size(), nch, ic.sorted.size(),
-                        std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count());
+                        tree.static_draws.size(), nch, ic.sorted.size(), ic.build_ms);
       }
       const bool cull =
           s_jak2_style && shrub_cull_enabled();  // jak1 keeps drawing every chunk
@@ -421,7 +520,18 @@ void build_frame(Loader* loader) {
       for (size_t di = 0; di < tree.static_draws.size(); di++) {
         const uint32_t first = n;
         for (const ShrubChunk& c : ic.chunks[di]) {
-          if (!cull || sphere_in_view_ref(c.sphere, cam.planes)) {
+          bool keep = !cull || sphere_in_view_ref(c.sphere, cam.planes);
+          if (keep && fog_cull) {
+            // max f over the chunk = f(center) + r * |grad f|: past fog saturation,
+            // every vertex is max-fogged, so the chunk cannot be seen. Cull it.
+            const float dx = c.sphere.x() - cp.trans.x();
+            const float dy = c.sphere.y() - cp.trans.y();
+            const float dz = c.sphere.z() - cp.trans.z();
+            const float f = hvdf_w + fw3 + fw0 * dx + fw1 * dy + fw2 * dz +
+                            c.sphere.w() * grad_w;
+            keep = f > fog_min;
+          }
+          if (keep) {
             memcpy(&idx[n], &ic.sorted[c.begin], c.count * sizeof(u32));
             n += c.count;
           }

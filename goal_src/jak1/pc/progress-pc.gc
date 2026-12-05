@@ -1130,10 +1130,12 @@
 								  bosnian))
 
 (define *text-languages*
+  ;; AI-assisted (user request 2026-11-23): only English + Italian.
   (static-text-list-array english
                           italian))
 
 (define *subtitle-languages*
+  ;; AI-assisted (user request 2026-11-23): only English + Italian.
   (static-text-list-array english
                           italian))
 
@@ -2240,13 +2242,10 @@
                    (set! sound? (= (-> (the-as (pointer symbol) (-> options (-> obj option-index) value-to-modify))) 'aspect16x9))
                    (set! (-> (the-as (pointer symbol) (-> options (-> obj option-index) value-to-modify))) 'aspect4x3))
                   (((game-option-type language))
-                   ;; AI-assisted (EN/IT only): back = italian -> english, english wraps to
-                   ;; italian (language-enum: english = 0, italian = 4). Any saved language
-                   ;; outside the menu lands on english after one press.
+                   ;; language selection. if not on first language, go back. if on first language, go to last.
+                   ;; AI-assisted (user request 2026-11-23): only English (0) <-> Italian (4).
                    (set! (-> (the-as (pointer int64) (-> options (-> obj option-index) value-to-modify)))
-                         (if (> (the-as int (-> (the-as (pointer uint64) (-> options (-> obj option-index) value-to-modify)))) 0)
-                           0
-                           4))
+                         (if (= (the-as int (-> (the-as (pointer uint64) (-> options (-> obj option-index) value-to-modify)))) 4) 0 4))
                    ;; language was updated.
                    (set! (-> obj language-transition) #t)
                    (set! (-> obj language-direction) #t)
@@ -2330,12 +2329,10 @@
                    (set! sound? (= (-> (the-as (pointer symbol) (-> options (-> obj option-index) value-to-modify))) 'aspect4x3))
                    (set! (-> (the-as (pointer symbol) (-> options (-> obj option-index) value-to-modify))) 'aspect16x9))
                   (((game-option-type language))
-                   ;; AI-assisted (EN/IT only): forward = english -> italian, italian wraps
-                   ;; to english (language-enum: english = 0, italian = 4).
+                   ;; same thing as before. if at last, go to first. otherwise, keep going forward.
+                   ;; AI-assisted (user request 2026-11-23): only English (0) <-> Italian (4).
                    (set! (-> (the-as (pointer int64) (-> options (-> obj option-index) value-to-modify)))
-                         (if (< (the-as int (-> (the-as (pointer uint64) (-> options (-> obj option-index) value-to-modify)))) 4)
-                           4
-                           0))
+                         (if (= (the-as int (-> (the-as (pointer uint64) (-> options (-> obj option-index) value-to-modify)))) 4) 0 4))
                    (set! (-> obj language-transition) #t)
                    (set! (-> obj language-direction) #f)
                    (set! sound? #t))
@@ -3161,7 +3158,8 @@
                     (((game-option-type language))
                      ;; language carousell. who knew this could be so complicated.
                      (let ((old-lang (-> obj language-selection))
-                           (new-lang (-> (the-as (pointer language-enum) (-> options index value-to-modify)))))
+                           (new-lang (-> (the-as (pointer language-enum) (-> options index value-to-modify))))
+                           (max-lang 6))
                        (if (-> obj language-transition)
                          (seekl! (-> obj language-x-offset) 200 (the int (* 10.0 (-> *display* time-adjust-ratio)))))
                        (when (>= (-> obj language-x-offset) 100)
@@ -3172,13 +3170,11 @@
                        (set! (-> font origin y) (the float (+ y-off 3)))
                        (set-color! font (font-color progress-blue))
                        0
-                       ;; AI-assisted (EN/IT only): with two languages every neighbour is
-                       ;; the other one (next/prev) or the current one (next2/prev2), so the
-                       ;; sliding animation stays inside the trimmed menu.
-                       (let ((next-lang (if (> (the-as int old-lang) 3) 0 4))
-                             (prev-lang (if (> (the-as int old-lang) 3) 0 4))
-                             (next2-lang (the-as int old-lang))
-                             (prev2-lang (the-as int old-lang)))
+                       (let ((next-lang (mod (+ old-lang 1) max-lang))
+                             (prev-lang (mod (+ max-lang -1 old-lang) max-lang))
+                             ;; these are used during the transition since it technically allows you to see 4 langs at once.
+                             (next2-lang (mod (+ old-lang 2) max-lang))
+                             (prev2-lang (mod (+ max-lang -2 old-lang) max-lang)))
                          (cond
                            ((-> obj language-direction)
                             (let ((a2-22 (- 200 (+ (-> obj language-x-offset) 100)))) (print-language-name prev-lang font a2-22 #f))

@@ -72,6 +72,42 @@ This gives us more freedom to write code how we want.
         :get-item-index-fn (lambda () (-> *setting-control* user-default stereo-mode))
         :on-confirm (lambda ((index int) (the-progress progress)) (set! (-> *setting-control* user-default stereo-mode) index)))))
 
+;; FIX 166 (Switch): the original *picture-options* page
+;; (engine/ui/progress/progress-static.gc) is the untouched PS2 page -- its
+;; sliders write straight into *setting-control* and nothing ever persists
+;; them, so contrast/brightness silently reset on every boot. This PC page
+;; binds them to pc-settings fields and saves on confirm, like every other
+;; -pc options page.
+(define *picture-options-pc*
+  (progress-new-generic-scrolling-page (text-id progress-picture-options)
+    (new 'static 'menu-generic-slider-option
+        :name (text-id progress-picture-contrast)
+        :min-value 0.0
+        :max-value 1.0
+        :step 0.01
+        :show-decimal? #t
+        :get-value-fn (lambda () (-> *pc-settings* picture-contrast))
+        :on-confirm (lambda ((val float))
+          (set! (-> *pc-settings* picture-contrast) val)
+          ;; user-default propagates to user-target/user-current in
+          ;; setting-control's per-frame apply-settings, which is what
+          ;; blit-displays reads for pc-set-brightness-contrast.
+          (set! (-> *setting-control* user-default contrast) val)
+          (pc-settings-save)))
+    (new 'static 'menu-generic-slider-option
+        :name (text-id progress-picture-brightness)
+        :min-value 0.0
+        :max-value 1.0
+        :step 0.01
+        :show-decimal? #t
+        :get-value-fn (lambda () (-> *pc-settings* picture-brightness))
+        :on-confirm (lambda ((val float))
+          (set! (-> *pc-settings* picture-brightness) val)
+          (set! (-> *setting-control* user-default brightness) val)
+          (pc-settings-save)))
+    )
+  )
+
 (define *options-options-pc* (new 'static 'menu-option-list
                     :y-center #xc6
                     :y-space 30
@@ -473,97 +509,65 @@ This gives us more freedom to write code how we want.
       :name (text-id progress-subtitle-language)
       :items (new 'static 'boxed-array :type text-id
                   (text-id progress-language-english)
-                  (text-id progress-language-french)
-                  (text-id progress-language-german)
-                  (text-id progress-language-spanish)
-                  (text-id progress-language-italian)
-                  (text-id progress-language-commentary)
-                  (text-id progress-language-japanese)
-                  (text-id progress-language-korean)
-                  (text-id progress-language-russian)
-                  (text-id progress-language-portuguese)
-                  (text-id progress-language-dutch)
-                  (text-id progress-language-english-uk)
-                  (text-id language-name-finnish)
-                  (text-id language-name-swedish)
-                  (text-id language-name-danish)
-                  (text-id language-name-norwegian)
-                  (text-id language-name-br-portuguese)
-                  (text-id language-name-hungarian)
-                  (text-id language-name-catalan)
-                  (text-id language-name-icelandic)
-                  (text-id language-name-polish)
-                  (text-id language-name-lithuanian)
-                  (text-id language-name-czech)
-                  (text-id language-name-croatian)
-                  (text-id language-name-galician)
-                  )
-      :get-item-index-fn (lambda () (-> *pc-settings* subtitle-language))
-      :on-confirm (lambda ((index int) (the-progress progress))
+                  (text-id progress-language-italian))
+      ;; AI-assisted (user request 2026-11-23): only English + Italian. The carousel
+      ;; position is no longer the language id: 0 = english (0), 1 = italian (4).
+      :get-item-index-fn (lambda () (if (= (the-as int (-> *pc-settings* subtitle-language)) 4) 1 0))
+      :on-confirm (lambda ((ui-index int) (the-progress progress))
+        (let ((index (if (= ui-index 1) 4 0)))
           (set! (-> *pc-settings* subtitle-language) (the-as pc-language index))
           (set! (-> *setting-control* user-default subtitle-language) (the-as language-enum index))
-          (pc-settings-save))))
+          (pc-settings-save)))))
 
 (defmacro game-options-pc-sound-language ()
   `(new 'static 'menu-generic-carousel-option
       :name (text-id progress-audio-language)
       :items (new 'static 'boxed-array :type text-id
                   (text-id progress-language-english)
-                  (text-id progress-language-french)
-                  (text-id progress-language-german)
-                  (text-id progress-language-spanish)
-                  (text-id progress-language-italian)
-                  (text-id progress-language-commentary)
-                  (text-id progress-language-japanese)
-                  (text-id progress-language-korean)
-                  (text-id progress-language-russian)
-                  (text-id progress-language-portuguese)
-                  (text-id progress-language-dutch)
-                  (text-id progress-language-english-uk)
-                  )
-      :get-item-index-fn (lambda () (-> *setting-control* user-default audio-language))
-      :on-confirm (lambda ((index int) (the-progress progress))
-          (set! (-> *setting-control* user-default audio-language) (the-as language-enum index))
-          (set! (-> *setting-control* user-current audio-language) (the-as language-enum index))
-          (pc-settings-save))))
+                  (text-id progress-language-italian))
+      ;; AI-assisted (user request 2026-11-23): only English + Italian. The carousel
+      ;; position is no longer the language id: 0 = english (0), 1 = italian (4).
+      :get-item-index-fn (lambda () (if (= (the-as int (-> *setting-control* user-default audio-language)) 4) 1 0))
+      :on-confirm (lambda ((ui-index int) (the-progress progress))
+        (let ((index (if (= ui-index 1) 4 0)))
+          (let ((lang (the-as language-enum index)))
+            (set! (-> *setting-control* user-default audio-language) lang)
+            (set! (-> *setting-control* user-current audio-language) lang)
+            ;; AI-assisted: same bug jak2 had (in-session VO language never switched).
+            ;; Writing user-current here makes current == target, so setting-control's
+            ;; update() (engine/game/settings.gc) never sees an audio-language change and
+            ;; skips its (set-language ...) rpc. The overlord's g_pszLanguage (which picks
+            ;; VAGWAD.<lang> for every streamed dialog line) kept the boot language and
+            ;; voices only switched after a full game restart. Send the rpc directly, with
+            ;; the same unsupported-language remap the update path uses, so the next spoken
+            ;; line already uses the new language.
+            (case lang
+              (((language-enum uk-english)
+                (language-enum korean)
+                (language-enum russian)
+                (language-enum dutch)
+                (language-enum portuguese))
+               (set-language (language-enum english)))
+              (else
+                (set-language lang)))
+            (pc-settings-save))))))
 
 (defmacro game-options-pc-text-language ()
   `(new 'static 'menu-generic-carousel-option
       :name (text-id progress-text-language)
       :items (new 'static 'boxed-array :type text-id
                   (text-id progress-language-english)
-                  (text-id progress-language-french)
-                  (text-id progress-language-german)
-                  (text-id progress-language-spanish)
-                  (text-id progress-language-italian)
-                  (text-id progress-language-commentary)
-                  (text-id progress-language-japanese)
-                  (text-id progress-language-korean)
-                  (text-id progress-language-russian)
-                  (text-id progress-language-portuguese)
-                  (text-id progress-language-dutch)
-                  (text-id progress-language-english-uk)
-                  (text-id language-name-finnish)
-                  (text-id language-name-swedish)
-                  (text-id language-name-danish)
-                  (text-id language-name-norwegian)
-                  (text-id language-name-br-portuguese)
-                  (text-id language-name-hungarian)
-                  (text-id language-name-catalan)
-                  (text-id language-name-icelandic)
-                  (text-id language-name-polish)
-                  (text-id language-name-lithuanian)
-                  (text-id language-name-czech)
-                  (text-id language-name-croatian)
-                  (text-id language-name-galician)
-                  )
-      :get-item-index-fn (lambda () (-> *pc-settings* text-language))
-      :on-confirm (lambda ((index int) (the-progress progress))
+                  (text-id progress-language-italian))
+      ;; AI-assisted (user request 2026-11-23): only English + Italian. The carousel
+      ;; position is no longer the language id: 0 = english (0), 1 = italian (4).
+      :get-item-index-fn (lambda () (if (= (the-as int (-> *pc-settings* text-language)) 4) 1 0))
+      :on-confirm (lambda ((ui-index int) (the-progress progress))
+        (let ((index (if (= ui-index 1) 4 0)))
           (set! (-> *setting-control* user-default language) (the-as language-enum index))
           (set! (-> *pc-settings* text-language) (the-as pc-language index))
           ;; NOTE - this doesn't actually work (naughty dog tried it too in their progress code)
           (load-level-text-files (the-as int (-> *pc-settings* text-language)))
-          (pc-settings-save))))
+          (pc-settings-save)))))
 
 (defmacro game-options-pc-subtitle-speaker ()
   `(new 'static 'menu-generic-carousel-option

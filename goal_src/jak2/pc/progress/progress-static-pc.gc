@@ -384,28 +384,30 @@ This gives us more freedom to write code how we want.
 (defmacro game-options-pc-subtitle-language ()
   `(new 'static 'menu-generic-carousel-option
       :name (text-id progress-sound-subtitle-language)
-      ;; AI-assisted (EN/IT only): two items, index translated to/from the pc-language /
-      ;; language-enum values (english = 0, italian = 4 in both).
       :items (new 'static 'boxed-array :type text-id
                   (text-id language-name-english)
                   (text-id language-name-italian))
-      :get-item-index-fn (lambda () (if (= (-> *pc-settings* subtitle-language) (pc-language italian)) 1 0))
-      :on-confirm (lambda ((index int) (the-progress progress))
-          (set! (-> *pc-settings* subtitle-language) (if (= index 1) (pc-language italian) (pc-language english)))
-          (set! (-> *setting-control* user-default subtitle-language) (if (= index 1) (language-enum italian) (language-enum english)))
-          (pc-settings-save))))
+      ;; AI-assisted (user request 2026-11-23): only English + Italian. The carousel
+      ;; position is no longer the language id: 0 = english (0), 1 = italian (4).
+      :get-item-index-fn (lambda () (if (= (the-as int (-> *pc-settings* subtitle-language)) 4) 1 0))
+      :on-confirm (lambda ((ui-index int) (the-progress progress))
+        (let ((index (if (= ui-index 1) 4 0)))
+          (set! (-> *pc-settings* subtitle-language) (the-as pc-language index))
+          (set! (-> *setting-control* user-default subtitle-language) (the-as language-enum index))
+          (pc-settings-save)))))
 
 (defmacro game-options-pc-sound-language ()
   `(new 'static 'menu-generic-carousel-option
       :name (text-id progress-sound-language)
-      ;; AI-assisted (EN/IT only): two items, index translated to/from the language-enum
-      ;; (english = 0, italian = 4). Only ENG/ITA VAGWADs stay on the card.
       :items (new 'static 'boxed-array :type text-id
                   (text-id language-name-english)
                   (text-id language-name-italian))
-      :get-item-index-fn (lambda () (if (= (-> *setting-control* user-default language) (language-enum italian)) 1 0))
-      :on-confirm (lambda ((index int) (the-progress progress))
-          (let ((lang (if (= index 1) (language-enum italian) (language-enum english))))
+      ;; AI-assisted (user request 2026-11-23): only English + Italian. The carousel
+      ;; position is no longer the language id: 0 = english (0), 1 = italian (4).
+      :get-item-index-fn (lambda () (if (= (the-as int (-> *setting-control* user-default language)) 4) 1 0))
+      :on-confirm (lambda ((ui-index int) (the-progress progress))
+        (let ((index (if (= ui-index 1) 4 0)))
+          (let ((lang (the-as language-enum index)))
             (set! (-> *setting-control* user-default language) lang)
             (set! (-> *setting-control* user-current language) lang)
             ;; AI-assisted: writing user-current here makes current == target, so
@@ -415,22 +417,23 @@ This gives us more freedom to write code how we want.
             ;; and voices only switched after a full game restart. Send the rpc
             ;; directly so the next spoken line already uses the new language.
             (set-language lang)
-            (pc-settings-save)))))
+            (pc-settings-save))))))
 
 (defmacro game-options-pc-text-language ()
   `(new 'static 'menu-generic-carousel-option
       :name (text-id progress-text-language)
-      ;; AI-assisted (EN/IT only): two items, index translated to/from pc-language
-      ;; (english = 0, italian = 4).
       :items (new 'static 'boxed-array :type text-id
                   (text-id language-name-english)
                   (text-id language-name-italian))
-      :get-item-index-fn (lambda () (if (= (-> *pc-settings* text-language) (pc-language italian)) 1 0))
-      :on-confirm (lambda ((index int) (the-progress progress))
-          (set! (-> *pc-settings* text-language) (if (= index 1) (pc-language italian) (pc-language english)))
+      ;; AI-assisted (user request 2026-11-23): only English + Italian. The carousel
+      ;; position is no longer the language id: 0 = english (0), 1 = italian (4).
+      :get-item-index-fn (lambda () (if (= (the-as int (-> *pc-settings* text-language)) 4) 1 0))
+      :on-confirm (lambda ((ui-index int) (the-progress progress))
+        (let ((index (if (= ui-index 1) 4 0)))
+          (set! (-> *pc-settings* text-language) (the-as pc-language index))
           ;; NOTE - this doesn't actually work (naughty dog tried it too in their progress code)
           (load-level-text-files (the-as int (-> *pc-settings* text-language)))
-          (pc-settings-save))))
+          (pc-settings-save)))))
 
 (defmacro game-options-pc-subtitle-speaker ()
   `(new 'static 'menu-generic-carousel-option

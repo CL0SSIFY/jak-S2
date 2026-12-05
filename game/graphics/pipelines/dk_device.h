@@ -39,9 +39,11 @@ bool init(int fb_width, int fb_height);
 bool is_up();
 void shutdown();
 
-//! Switch 2 dock/undock (AI-assisted): rebuild the swapchain, its images, the depth buffer and
-//! the S2 flip image at w x h. Render thread, between frames only (waits for the GPU to go idle).
-//! The swap interval must be applied again afterwards. False = renderer is down.
+//! FIX 155 (AI-assisted; Switch 1 subset of the Switch 2 fork's live resize, plan P1.2b):
+//! rebuild the swapchain, its colour images and the depth buffer (Switch 2: and the S2 flip
+//! image) at w x h. Render thread only, between frames: waits for both queues to go idle first.
+//! If the new size cannot be built the previous one is restored. true = renderer usable (maybe
+//! at the old size); false = renderer is down. Apply the swap interval again afterwards.
 bool resize(int w, int h);
 //! Current swapchain size (changes on resize()).
 int fb_width();

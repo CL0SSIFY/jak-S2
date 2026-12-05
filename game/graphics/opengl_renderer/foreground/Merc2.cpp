@@ -9,7 +9,13 @@
 #include "game/graphics/opengl_renderer/background/background_common.h"
 
 #if defined(__SWITCH__)
+#include <unordered_map>
+#include <unordered_set>
+
+#include "game/graphics/deko3d_renderer/dk_texture_gpu.h"
+
 #include "game/switch/imgui_stub.h"
+#include "game/switch/run_log.h"
 #else
 #include "third-party/imgui/imgui.h"
 #endif
@@ -628,6 +634,85 @@ void Merc2::handle_pc_model(const DmaTransfer& setup,
 
   u64 hash = fnv64(model->name);
 
+#if defined(__SWITCH__)
+  // J18 probe (AI-assisted): black merc props (jak3 wasteland cars/posts, jak2 breakable
+  // walls). One line per model name: lights + the first textures it binds, so one SD trip
+  // tells "black texture" from "black lighting". gk_dkgl_mercnotex.txt draws merc with
+  // vertex lighting only (no texture) for the A/B.
+  static const bool s_merc_notex =
+      std::fopen("sdmc:/switch/jak3/gk_dkgl_mercnotex.txt", "r") != nullptr ||
+      std::fopen("sdmc:/switch/jak2/gk_dkgl_mercnotex.txt", "r") != nullptr;
+  {
+    static std::unordered_set<u64> s_probed;
+    if (s_probed.size() < 600 && s_probed.insert(hash).second) {
+      const auto& a = current_lights.ambient;
+      const auto& c0 = current_lights.color0;
+      std::string texs;
+      int shown = 0;
+      for (const auto& e : model->effects) {
+        for (const auto& d : e.all_draws) {
+          if (shown >= 3 || d.eye_id != 0xff) {
+            continue;
+          }
+          shown++;
+          const int ti = d.tree_tex_id;
+          char buf[200];
+          if (ti >= 0 && ti < (int)lev->textures.size() && lev->level &&
+              ti < (int)lev->level->textures.size()) {
+            const auto& t = lev->level->textures[ti];
+            u32 mean[3] = {0, 0, 0};
+            if (t.format == tfrag3::TEXTURE_FMT_RGBA && (size_t)t.w * t.h * 4 <= t.data.size() &&
+                t.w * t.h > 0) {
+              const u8* px = (const u8*)t.data.data();
+              for (size_t p = 0; p < (size_t)t.w * t.h; p++) {
+                for (int c = 0; c < 3; c++) {
+                  mean[c] += px[p * 4 + c];
+                }
+              }
+              for (int c = 0; c < 3; c++) {
+                mean[c] /= (u32)(t.w * t.h);
+              }
+            }
+            snprintf(buf, sizeof(buf), " [t%d id=%u %s/%s %ux%u f%u data=%zu rgb=%u,%u,%u]", ti,
+                     (unsigned)lev->textures[ti], t.debug_tpage_name.c_str(),
+                     t.debug_name.c_str(), t.w, t.h, (unsigned)t.format, t.data.size(), mean[0],
+                     mean[1], mean[2]);
+          } else {
+            snprintf(buf, sizeof(buf), " [t%d OUT-OF-RANGE n=%zu]", ti, lev->textures.size());
+          }
+          texs += buf;
+        }
+      }
+      switch_run_logf("[mercprobe] %s lev=%s bits=%u w1=%u amb=%.2f,%.2f,%.2f,%.2f "
+                      "c0=%.2f,%.2f,%.2f%s",
+                      model->name.c_str(), lev->level ? lev->level->level_name.c_str() : "?",
+                      (unsigned)flags->bitflags, (unsigned)current_lights.w1, a.x(), a.y(), a.z(),
+                      a.w(), c0.x(), c0.y(), c0.z(), texs.c_str());
+    }
+  }
+  // J18 periodic light log (AI-assisted): the probe above logs once per boot, so a car that
+  // turns black later is never caught. gk_dkgl_merclog.txt = full lights every ~120 draws.
+  static const bool s_merc_log =
+      std::fopen("sdmc:/switch/jak3/gk_dkgl_merclog.txt", "r") != nullptr ||
+      std::fopen("sdmc:/switch/jak2/gk_dkgl_merclog.txt", "r") != nullptr;
+  if (s_merc_log) {
+    static std::unordered_map<u64, u32> s_calls;
+    static u32 s_lines = 0;
+    if (s_lines < 6000 && (s_calls[hash]++ % 120) == 0) {
+      s_lines++;
+      const auto& L = current_lights;
+      // J18 (AI-assisted): w1/w2 added -- the sink/despawn fade state was never captured
+      // ([mercprobe] only fires at spawn, where w1=0 for cars).
+      switch_run_logf("[merclog] %s w1=%u w2=%u amb=%.2f,%.2f,%.2f c0=%.2f,%.2f,%.2f "
+                      "c1=%.2f,%.2f,%.2f c2=%.2f,%.2f,%.2f d0=%.2f,%.2f,%.2f",
+                      model->name.c_str(), (unsigned)L.w1, (unsigned)L.w2, L.ambient.x(),
+                      L.ambient.y(), L.ambient.z(), L.color0.x(), L.color0.y(), L.color0.z(),
+                      L.color1.x(), L.color1.y(), L.color1.z(), L.color2.x(), L.color2.y(),
+                      L.color2.z(), L.direction0.x(), L.direction0.y(), L.direction0.z());
+    }
+  }
+#endif
+
   DrawArgs args;
   args.lev_bucket = lev_bucket;
   args.jak1_water_mode = uses_water;
@@ -636,6 +721,9 @@ void Merc2::handle_pc_model(const DmaTransfer& setup,
   args.lights = lights;
   args.first_bone = first_bone;
   args.no_texture = render_state->version == GameVersion::Jak3 && model_no_texture;
+#if defined(__SWITCH__)
+  args.no_texture = args.no_texture || s_merc_notex;
+#endif
 
   // loop over effects, creating draws for each
   for (size_t ei = 0; ei < model->effects.size(); ei++) {
@@ -1219,6 +1307,103 @@ void Merc2::flush_draw_buckets(SharedRenderState* render_state,
   m_next_mod_vtx_buffer = 0;
 }
 
+#if defined(__SWITCH__)
+// FIX 163 (AI-assisted, J18): defined in loader/LoaderStages.cpp -- the same BCn decoder
+// the FIX 162 h64 path used to upload these very textures as RGBA8. Global scope on
+// purpose: a block-scope declaration inside the anonymous namespace below would denote a
+// different, never-defined (anonymous)::fix89_decode_bcn_mip and fail to link.
+void fix89_decode_bcn_mip(const u8* src, u32 w, u32 h, bool is_bc1, u32* dst);
+
+namespace {
+// J18 bind probe (AI-assisted): black merc (jak3 cars, jak2 breakable walls) samples black RGB
+// with the model's own texture id. Log what the bound dk id really is at DRAW time: alive or
+// freed, and the image's size/format/mips next to the fr3 texture it should be. One line per
+// id, plus a line whenever its alive state flips; dead binds are counted.
+void merc_bind_probe(const LevelData* lev, int ti) {
+  static std::unordered_map<u32, int> s_seen;  // id -> last alive state
+  static u32 s_lines = 0;
+  static u64 s_dead = 0;
+  static u64 s_next_dead_report = 1;
+  const u32 id = lev->textures[ti];
+  u32 w = 0, h = 0, mips = 0, fmt = 0;
+  const bool alive = dktexgpu::describe(id, &w, &h, &mips, &fmt);
+  if (!alive && ++s_dead >= s_next_dead_report) {
+    s_next_dead_report *= 2;
+    switch_run_logf("[mercbind] dead binds total %llu", (unsigned long long)s_dead);
+  }
+  auto it = s_seen.find(id);
+  if (it != s_seen.end() && it->second == (int)alive) {
+    return;
+  }
+  s_seen[id] = (int)alive;
+  if (s_lines >= 1500) {
+    return;
+  }
+  s_lines++;
+  const tfrag3::Texture* t = (lev->level && ti < (int)lev->level->textures.size())
+                                 ? &lev->level->textures[ti]
+                                 : nullptr;
+  const bool mismatch = t && alive && (t->w != w || t->h != h);
+  switch_run_logf("[mercbind] lev=%s t%d id=%u alive=%d dk=%ux%u m%u f%u fr3=%s/%s %ux%u f%u%s",
+                  lev->level ? lev->level->level_name.c_str() : "?", ti, (unsigned)id,
+                  (int)alive, w, h, mips, fmt, t ? t->debug_tpage_name.c_str() : "?",
+                  t ? t->debug_name.c_str() : "?", t ? t->w : 0, t ? t->h : 0,
+                  t ? (unsigned)t->format : 0, mismatch ? " MISMATCH" : "");
+
+  // FIX 163 (AI-assisted, J18 content probe): FIX 162 put these textures on the GPU as
+  // RGBA8 (f0 m7/m8 in every [mercbind] line of the 2026-11-23 boot) and the cars STILL
+  // sample black, so log what the level-0 content actually is, once per id: overall mean
+  // RGB ("the decode is black"), border mean ("UV overrun samples a black tpage edge")
+  // and texel 0. Runs off the fr3 payload, needs nothing from the GPU.
+  static std::unordered_map<u32, u32> s_rgb_done;
+  if (t && s_rgb_done.insert({id, 1}).second) {
+    const u32 pw = t->w, ph = t->h;
+    const u32* px = nullptr;
+    std::vector<u32> rgba;
+    const u64 blocks = u64((pw + 3) / 4) * ((ph + 3) / 4);
+    if (t->format == tfrag3::TEXTURE_FMT_RGBA && t->data.size() >= (size_t)pw * ph) {
+      px = t->data.data();
+    } else if ((t->format == tfrag3::TEXTURE_FMT_BC1 ||
+                t->format == tfrag3::TEXTURE_FMT_BC3) &&
+               !t->mip_offsets.empty() &&
+               u64(t->mip_offsets[0]) + blocks * (t->format == tfrag3::TEXTURE_FMT_BC1 ? 8 : 16) <=
+                   t->bcn_data.size()) {
+      rgba.resize((size_t)pw * ph);
+      fix89_decode_bcn_mip(t->bcn_data.data() + t->mip_offsets[0], pw, ph,
+                           t->format == tfrag3::TEXTURE_FMT_BC1, rgba.data());
+      px = rgba.data();
+    }
+    if (px && pw && ph) {
+      double mr = 0, mg = 0, mb = 0;  // all-pixel sums (data words are 0xAABBGGRR)
+      double br = 0, bg = 0, bb = 0;  // border-pixel sums
+      u64 n = 0, bn = 0;
+      for (u32 y = 0; y < ph; y++) {
+        for (u32 x = 0; x < pw; x++) {
+          const u32 p = px[(size_t)y * pw + x];
+          const u32 r = p & 0xff, g = (p >> 8) & 0xff, b = (p >> 16) & 0xff;
+          mr += r;
+          mg += g;
+          mb += b;
+          n++;
+          if (x == 0 || y == 0 || x + 1 == pw || y + 1 == ph) {
+            br += r;
+            bg += g;
+            bb += b;
+            bn++;
+          }
+        }
+      }
+      switch_run_logf("[mercrgb] id=%u %s/%s f%u mean=%u,%u,%u border=%u,%u,%u tex0=%08x",
+                      (unsigned)id, t->debug_tpage_name.c_str(), t->debug_name.c_str(),
+                      (unsigned)t->format, (unsigned)(mr / n), (unsigned)(mg / n),
+                      (unsigned)(mb / n), (unsigned)(br / bn), (unsigned)(bg / bn),
+                      (unsigned)(bb / bn), px[0]);
+    }
+  }
+}
+}  // namespace
+#endif
+
 void Merc2::do_draws(const Draw* draw_array,
                      const LevelData* lev,
                      u32 num_draws,
@@ -1232,6 +1417,18 @@ void Merc2::do_draws(const Draw* draw_array,
   bool normal_vtx_buffer_bound = true;
 
   bool fog_on = true;
+#if defined(__SWITCH__)
+  {
+    // J18 fog probe (AI-assisted): distant jak3 merc fogs to black. Which fog colour does
+    // merc get? (FIX 156 fills render_state->fog_color from the bucket-2 vis packets.)
+    static u32 s_fog_calls = 0;
+    if ((s_fog_calls++ % 3000) == 0 && s_fog_calls < 60000) {
+      switch_run_logf("[mercfog] rgb=%u,%u,%u intensity=%.1f",
+                      (unsigned)render_state->fog_color[0], (unsigned)render_state->fog_color[1],
+                      (unsigned)render_state->fog_color[2], (double)render_state->fog_intensity);
+    }
+  }
+#endif
 
   for (u32 di = 0; di < num_draws; di++) {
     auto& draw = draw_array[di];
@@ -1274,6 +1471,9 @@ void Merc2::do_draws(const Draw* draw_array,
 #endif
     if (draw.texture != last_tex) {
       if (draw.texture < (int)lev->textures.size() && draw.texture >= 0) {
+#if defined(__SWITCH__)
+        merc_bind_probe(lev, draw.texture);
+#endif
         glBindTexture(GL_TEXTURE_2D, lev->textures.at(draw.texture));
       } else if ((draw.texture & 0xffffff00) == 0xefffff00) {
         // Switch dkgl (AI-assisted): the dkgl render state has no EyeRenderer; the native
@@ -1326,6 +1526,19 @@ void Merc2::do_draws(const Draw* draw_array,
       set_uniform(uniforms.light_color[1], m_lights_buffer[draw.light_idx].color1);
       set_uniform(uniforms.light_color[2], m_lights_buffer[draw.light_idx].color2);
       set_uniform(uniforms.light_ambient, m_lights_buffer[draw.light_idx].ambient);
+#if defined(__SWITCH__)
+      // J18 A/B (AI-assisted): neutral lights on all merc. Cars coloured with this flag ->
+      // the game's light values are the bug; still black -> texture/GPU side.
+      static const bool s_light_fix =
+          std::fopen("sdmc:/switch/jak3/gk_dkgl_merclightfix.txt", "r") != nullptr ||
+          std::fopen("sdmc:/switch/jak2/gk_dkgl_merclightfix.txt", "r") != nullptr;
+      if (s_light_fix) {
+        set_uniform(uniforms.light_color[0], math::Vector4f(1.f, 1.f, 1.f, 1.f));
+        set_uniform(uniforms.light_color[1], math::Vector4f(0.f, 0.f, 0.f, 1.f));
+        set_uniform(uniforms.light_color[2], math::Vector4f(0.f, 0.f, 0.f, 1.f));
+        set_uniform(uniforms.light_ambient, math::Vector4f(0.5f, 0.5f, 0.5f, 1.f));
+      }
+#endif
       last_light = draw.light_idx;
     }
 
@@ -1340,6 +1553,33 @@ void Merc2::do_draws(const Draw* draw_array,
     }
 
     if (m_lights_buffer[draw.light_idx].w1 && !set_fade) {
+#if defined(__SWITCH__)
+      // J18 fade probe (AI-assisted): every captured [mercprobe] line is spawn-time w1=0, so
+      // the two-pass fade path has NEVER been observed on hardware. Log when a model actually
+      // enters it (event + fade-value change detection, keyed on the model hash) so the next
+      // SD trip shows whether the black car is mid-fade (w1!=0) or in a plain dead-state draw.
+      {
+        static const bool s_fade_log =
+            std::fopen("sdmc:/switch/jak3/gk_dkgl_merclog.txt", "r") != nullptr ||
+            std::fopen("sdmc:/switch/jak2/gk_dkgl_merclog.txt", "r") != nullptr;
+        static std::unordered_map<u64, float> s_fade_seen;
+        static u32 s_fade_lines = 0;
+        if (s_fade_log && s_fade_lines < 1500) {
+          const float fade = m_lights_buffer[draw.light_idx].w2 / 128.f;
+          auto it = s_fade_seen.find(draw.hash);
+          if (it == s_fade_seen.end() || it->second - fade > 0.05f ||
+              fade - it->second > 0.05f) {
+            s_fade_seen[draw.hash] = fade;
+            s_fade_lines++;
+            switch_run_logf("[mercfade] hash=%llx lev=%s w1=%u w2=%u fade=%.3f",
+                            (unsigned long long)draw.hash,
+                            lev->level ? lev->level->level_name.c_str() : "?",
+                            (unsigned)m_lights_buffer[draw.light_idx].w1,
+                            (unsigned)m_lights_buffer[draw.light_idx].w2, (double)fade);
+          }
+        }
+      }
+#endif
       DrawMode mode = draw.mode;
       mode.set_alpha_blend(DrawMode::AlphaBlend::SRC_DST_SRC_DST);
       mode.set_ab(true);
