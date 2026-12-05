@@ -142,3 +142,4 @@ hw-logs/
 /.playwright-mcp/
 build-switch2-package/
 build-switch2-release/
+build-switch2-mods/

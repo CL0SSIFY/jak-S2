@@ -370,7 +370,15 @@ def cli(argv: list[str]) -> int:
     ap.add_argument("--nro", type=Path)
     ap.add_argument("--covers", type=Path)
     ap.add_argument("--extractor", type=Path)
+    ap.add_argument("--add-mod", action="append", default=[], metavar="GAME=PATH",
+                    help="EXPERIMENTAL: build an OpenGOAL mod release (zip/tar/folder) for the "
+                         "Switch (needs the base game built first)")
+    ap.add_argument("--add-texpack", action="append", default=[], metavar="GAME=PATH",
+                    help="EXPERIMENTAL: bake a texture pack (zip/folder) for the Switch")
     a = ap.parse_args(argv)
+
+    if a.add_mod or a.add_texpack:
+        return cli_mods(ap, a)
 
     isos: dict[str, Path] = {}
     for item in a.iso:
@@ -403,6 +411,31 @@ def cli(argv: list[str]) -> int:
                            lambda cmd: popen_streaming(cmd, print, cancel)))
         return 0
     except (base.StageError, base.Cancelled) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+def cli_mods(ap, a) -> int:
+    """--add-mod / --add-texpack (AI-assisted): build into the package tree, then the card."""
+    import switch2_mods as mods
+    exe = a.extractor or base.find_extractor()
+    if exe is None:
+        ap.error("extractor binary not found; pass --extractor")
+    exe = Path(exe).expanduser().resolve()  # the extractor runs with cwd = the repo
+    cancel = threading.Event()
+    jobs = [(mods.build_mod, item) for item in a.add_mod] + \
+           [(mods.build_texpack, item) for item in a.add_texpack]
+    try:
+        for build, item in jobs:
+            game, _, path = item.partition("=")
+            if game not in GAMES or not path:
+                ap.error(f"bad {item!r} (want jak1=PATH)")
+            built = build(game, Path(path).expanduser().resolve(), exe, OUT_ROOT, print,
+                          lambda cmd: popen_streaming(cmd, print, cancel))
+            if a.sd is not None:
+                mods.install(built, a.sd, print)
+        return 0
+    except (mods.ModError, base.StageError, base.Cancelled) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -480,6 +513,31 @@ def gui() -> None:
             ttk.Entry(line, textvariable=self.sd_root).pack(side="left", fill="x", expand=True)
             ttk.Button(line, text="Browse...", command=self._pick_sd).pack(side="left")
 
+            # AI-assisted: mods + texture packs (EXPERIMENTAL), built into the same SD tree.
+            modf = ttk.LabelFrame(frm, text="Mods and texture packs (EXPERIMENTAL - needs the "
+                                            "game built above first)", padding=6)
+            modf.grid(row=6, column=0, columnspan=4, sticky="we", **pad)
+            modf.columnconfigure(2, weight=1)
+            self.mod_game = tk.StringVar(value=s.get("mod_game", "jak1"))
+            self.mod_path = tk.StringVar(value="")
+            ttk.Combobox(modf, textvariable=self.mod_game, values=list(GAMES), width=6,
+                         state="readonly").grid(row=0, column=0, **pad)
+            ttk.Entry(modf, textvariable=self.mod_path).grid(row=0, column=2, sticky="we", **pad)
+            ttk.Button(modf, text="File...", command=lambda: self._pick_mod(False)).grid(
+                row=0, column=3, **pad)
+            ttk.Button(modf, text="Folder...", command=lambda: self._pick_mod(True)).grid(
+                row=0, column=4, **pad)
+            mb = ttk.Frame(modf)
+            mb.grid(row=1, column=0, columnspan=5, sticky="w", **pad)
+            self.add_mod = ttk.Button(mb, text="Add mod", command=lambda: self._start_mod("mod"))
+            self.add_mod.pack(side="left")
+            self.add_tex = ttk.Button(mb, text="Add texture pack",
+                                      command=lambda: self._start_mod("texpack"))
+            self.add_tex.pack(side="left", padx=8)
+            ttk.Label(mb, text="A mod release (zip) from the OpenGOAL mod launcher, or a texture "
+                               "pack zip. Mods that change the game engine can't work.").pack(
+                side="left", padx=8)
+
             info = ttk.Frame(frm)
             info.grid(row=2, column=0, columnspan=4, sticky="we", **pad)
             exe, nro = base.find_extractor(), find_launcher_nro()
@@ -509,8 +567,69 @@ def gui() -> None:
             d = {f"use_{g}": self.use[g].get() for g in GAMES}
             d.update({f"iso_{g}": self.path[g].get().strip() for g in GAMES})
             d.update(build=self.build.get(), all_languages=self.all_lang.get(),
-                     zip=self.zip.get(), sd=self.sd.get(), sd_root=self.sd_root.get().strip())
+                     zip=self.zip.get(), sd=self.sd.get(), sd_root=self.sd_root.get().strip(),
+                     mod_game=self.mod_game.get())
             return d
+
+        def _pick_mod(self, folder):
+            p = (filedialog.askdirectory(parent=self, title="Mod or texture pack folder") if folder
+                 else filedialog.askopenfilename(
+                     parent=self, title="Mod or texture pack",
+                     filetypes=[("Archives", "*.zip *.tar *.tar.gz *.tgz"), ("All files", "*.*")]))
+            if p:
+                self.mod_path.set(p)
+
+        def _start_mod(self, kind):
+            if self.running:
+                return
+            src = Path(self.mod_path.get().strip()).expanduser()
+            if not self.mod_path.get().strip() or not src.exists():
+                messagebox.showerror(APP_TITLE, "Choose a mod or texture pack first.", parent=self)
+                return
+            if self.exe is None:
+                messagebox.showerror(APP_TITLE, "The extractor was not found next to this tool.",
+                                     parent=self)
+                return
+            sd_root = None
+            if self.sd.get():
+                txt = self.sd_root.get().strip()
+                sd_root = Path(txt).expanduser() if txt else base.detect_sd_root()
+                if sd_root is None or not sd_root.is_dir():
+                    messagebox.showerror(APP_TITLE, "No SD card found. Insert it or use Browse...",
+                                         parent=self)
+                    return
+                self.sd_root.set(str(sd_root))
+            save(self._settings())
+            self.cancel.clear()
+            self.running = True
+            for b in (self.start, self.add_mod, self.add_tex):
+                b.state(["disabled"])
+            self.stop.state(["!disabled"])
+            self.bar.start(40)
+            threading.Thread(target=self._work_mod,
+                             args=(kind, self.mod_game.get(), src.resolve(), sd_root),
+                             daemon=True).start()
+
+        def _work_mod(self, kind, game, src, sd_root):
+            import switch2_mods as mods
+            put = self.q.put
+            try:
+                build = mods.build_mod if kind == "mod" else mods.build_texpack
+                put(("stage", f"{game}: building {'mod' if kind == 'mod' else 'texture pack'} ..."))
+                built = build(game, src, Path(self.exe).resolve(), OUT_ROOT,
+                              lambda m: put(("log", m)),
+                              lambda cmd: popen_streaming(cmd, lambda m: put(("log", m)),
+                                                          self.cancel, self.holder))
+                msg = f"Built: {built}"
+                if sd_root is not None:
+                    msg = f"Installed: {mods.install(built, sd_root, lambda m: put(('log', m)))}"
+                put(("done", (True, msg + "\nChoose it on the Switch: launcher -> X (Mods).")))
+            except base.Cancelled:
+                put(("done", (False, "Cancelled.")))
+            except (mods.ModError, base.StageError) as exc:
+                put(("done", (False, str(exc))))
+            except Exception as exc:  # noqa: BLE001
+                put(("done", (False, f"Unexpected error: {exc!r}")))
 
         def _pick(self, g, folder):
             p = (filedialog.askdirectory(parent=self, title=f"{g}: extracted folder") if folder
@@ -616,7 +735,8 @@ def gui() -> None:
                         ok, msg = p
                         self.running = False
                         self.bar.stop()
-                        self.start.state(["!disabled"])
+                        for b in (self.start, self.add_mod, self.add_tex):
+                            b.state(["!disabled"])
                         self.stop.state(["disabled"])
                         self.stage.set("Done." if ok else "Failed.")
                         self._log(msg)
