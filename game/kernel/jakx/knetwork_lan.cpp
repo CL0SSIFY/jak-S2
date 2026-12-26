@@ -758,18 +758,31 @@ size_t next_message(const std::vector<u8>& in, size_t pos, u8* type, Reader* bod
   return 2 + (size_t)len;
 }
 
+// The game calls us on a GOAL stack, inside the emulated memory. The Switch 1 system can't transfer
+// socket data to or from there (same limit as FIX 7u in kmemcard.cpp): an 8 KB recv always failed,
+// so every LAN connection looked closed. Socket data therefore goes through this normal memory.
+// Only the game thread uses it.
+alignas(0x1000) u8 g_io_buf[8192];
+
 // false = closed or broken
 bool receive(int fd, std::vector<u8>& in) {
-  u8 buf[8192];
+  u8* const buf = g_io_buf;
   for (int k = 0; k < 64; k++) {
-    const int n = (int)recv(fd, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+    const int n = (int)recv(fd, reinterpret_cast<char*>(buf), sizeof(g_io_buf), 0);
     if (n > 0) {
       in.insert(in.end(), buf, buf + n);
-      if (n < (int)sizeof(buf)) {
+      if (n < (int)sizeof(g_io_buf)) {
         return true;
       }
+    } else if (n < 0 && would_block()) {
+      return true;
     } else {
-      return n < 0 && would_block();
+#ifndef _WIN32
+      if (n < 0) {
+        lg::warn("[lan] reading failed, error {}", errno);
+      }
+#endif
+      return false;
     }
   }
   return true;
@@ -1106,10 +1119,10 @@ void update_find() {
   }
   std::vector<std::pair<u32, u16>> askers;
   for (int k = 0; k < 64; k++) {
-    u8 buf[2048];
+    u8* const buf = g_io_buf;
     sockaddr_in a{};
     socklen_t len = sizeof(a);
-    const int n = (int)recvfrom(g_find_fd, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+    const int n = (int)recvfrom(g_find_fd, reinterpret_cast<char*>(buf), sizeof(g_io_buf), 0,
                                 (sockaddr*)&a, &len);
     if (n < 0) {
       break;
@@ -1576,11 +1589,13 @@ u64 udp_close(s32 sock) {
 }
 
 u64 udp_sendto(s32 sock, u32 data, s32 len, u32 ip, s32 port) {
-  if (g_race_fd < 0 || sock != g_race_fd + 1 || len <= 0 || !ee_ok(data, len)) {
+  if (g_race_fd < 0 || sock != g_race_fd + 1 || len <= 0 || len > (s32)sizeof(g_io_buf) ||
+      !ee_ok(data, len)) {
     return (u64)(s64)-1;
   }
+  memcpy(g_io_buf, ee<u8>(data), len);
   sockaddr_in a = make_addr(ip, (u16)port);
-  const int n = (int)sendto(g_race_fd, ee<char>(data), len, 0, (sockaddr*)&a, sizeof(a));
+  const int n = (int)sendto(g_race_fd, reinterpret_cast<const char*>(g_io_buf), len, 0, (sockaddr*)&a, sizeof(a));
   // a full buffer is just a lost packet
   return (u64)(s64)(n < 0 && would_block() ? len : n);
 }
@@ -1590,10 +1605,10 @@ u64 udp_recvfrom(s32 sock, u32 data, s32 max_len, u32 ip_out, u32 port_out) {
     return (u64)(s64)-1;
   }
   for (int k = 0; k < 128; k++) {
-    u8 buf[2048];
+    u8* const buf = g_io_buf;
     sockaddr_in a{};
     socklen_t len = sizeof(a);
-    const int n = (int)recvfrom(g_race_fd, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+    const int n = (int)recvfrom(g_race_fd, reinterpret_cast<char*>(buf), sizeof(g_io_buf), 0,
                                 (sockaddr*)&a, &len);
     if (n < 0) {
       break;
