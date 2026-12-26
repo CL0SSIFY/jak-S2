@@ -163,9 +163,10 @@ inline constexpr UniformSlot kSlots_tex_anim_frag[] = {
     {"tcc", 48, 16},
     {"channel_scramble", 64, 16},
     {"alpha_multiply", 80, 16},
-    {"minimum", 96, 16},
-    {"maximum", 112, 16},
-    {"slime_scroll", 128, 16},
+    {"alpha_ref", 96, 16},
+    {"minimum", 112, 16},
+    {"maximum", 128, 16},
+    {"slime_scroll", 144, 16},
 };
 inline constexpr UniformSlot kSlots_tfrag3_vert[] = {
     {"hvdf_offset", 0, 16},
@@ -246,7 +247,8 @@ inline constexpr UniformSlot kSlots_sprite_distort_vert[] = {
     {"u_color", 0, 16},
 };
 inline constexpr UniformSlot kSlots_sprite_distort_frag[] = {
-    {nullptr, 0, 0},
+    {"u_tex_y", 0, 16},
+    {"u_tex_scale", 16, 16},
 };
 inline constexpr UniformSlot kSlots_simple_texture_vert[] = {
     {"tex_coord_0", 0, 16},
@@ -260,6 +262,81 @@ inline constexpr UniformSlot kSlots_slow_time_vert[] = {
 };
 inline constexpr UniformSlot kSlots_slow_time_frag[] = {
     {nullptr, 0, 0},
+};
+inline constexpr UniformSlot kSlots_shrub_vert[] = {
+    {"hvdf_offset", 0, 16},
+    {"camera", 16, 64},
+    {"fog_constant", 80, 16},
+    {"fog_min", 96, 16},
+    {"fog_max", 112, 16},
+    {"decal", 128, 16},
+    {"cam_trans", 144, 16},
+    {"pc_camera", 160, 64},
+};
+inline constexpr UniformSlot kSlots_shrub_frag[] = {
+    {"alpha_min", 0, 16},
+    {"alpha_max", 16, 16},
+    {"fog_color", 32, 16},
+    {"gfx_hack_no_tex", 48, 16},
+};
+inline constexpr UniformSlot kSlots_tie_wind_vert[] = {
+    {"hvdf_offset", 0, 16},
+    {"camera", 16, 64},
+    {"fog_constant", 80, 16},
+    {"fog_min", 96, 16},
+    {"fog_max", 112, 16},
+    {"decal", 128, 16},
+};
+inline constexpr UniformSlot kSlots_tie_wind_frag[] = {
+    {"alpha_min", 0, 16},
+    {"alpha_max", 16, 16},
+    {"fog_color", 32, 16},
+    {"gfx_hack_no_tex", 48, 16},
+};
+inline constexpr UniformSlot kSlots_sprite3_3d_vert[] = {
+    {"hvdf_offset", 0, 16},
+    {"camera", 16, 64},
+    {"hud_matrix", 80, 64},
+    {"hud_hvdf_offset", 144, 16},
+    {"hud_hvdf_user", 160, 1200},
+    {"pfog0", 1360, 16},
+    {"fog_min", 1376, 16},
+    {"fog_max", 1392, 16},
+    {"min_scale", 1408, 16},
+    {"max_scale", 1424, 16},
+    {"deg_to_rad", 1440, 16},
+    {"inv_area", 1456, 16},
+    {"basis_x", 1472, 16},
+    {"basis_y", 1488, 16},
+    {"xy_array", 1504, 128},
+    {"xyz_array", 1632, 64},
+    {"st_array", 1696, 64},
+};
+inline constexpr UniformSlot kSlots_sprite3_3d_frag[] = {
+    {"alpha_min", 0, 16},
+    {"alpha_max", 16, 16},
+};
+inline constexpr UniformSlot kSlots_car_texture_layer_vert[] = {
+    {nullptr, 0, 0},
+};
+inline constexpr UniformSlot kSlots_car_texture_layer_frag[] = {
+    {"rgba", 0, 16},
+    {"alpha_scale", 16, 16},
+};
+inline constexpr UniformSlot kSlots_motion_blur_vert[] = {
+    {nullptr, 0, 0},
+};
+inline constexpr UniformSlot kSlots_motion_blur_frag[] = {
+    {"rect", 0, 16},
+    {"pixel", 16, 16},
+    {"blur_size", 32, 16},
+    {"amount", 48, 16},
+};
+inline constexpr UniformSlot kSlots_movie_yuv_vert[] = {
+    {"flip", 0, 16},
+};
+inline constexpr UniformSlot kSlots_movie_yuv_frag[] = {
+    {"alpha", 0, 16},
 };
 
 inline constexpr ProgramUniformTable kProgramUniformTables[] = {
@@ -342,7 +419,7 @@ inline constexpr ProgramUniformTable kProgramUniformTables[] = {
       // vert
           { kSlots_tex_anim_vert, 3, 144 },
       // frag
-          { kSlots_tex_anim_frag, 9, 144 }, },
+          { kSlots_tex_anim_frag, 10, 160 }, },
     { "tfrag3",
       // vert
           { kSlots_tfrag3_vert, 8, 224 },
@@ -382,7 +459,7 @@ inline constexpr ProgramUniformTable kProgramUniformTables[] = {
       // vert
           { kSlots_sprite_distort_vert, 1, 16 },
       // frag
-          { kSlots_sprite_distort_frag, 0, 0 }, },
+          { kSlots_sprite_distort_frag, 2, 32 }, },
     { "simple_texture",
       // vert
           { kSlots_simple_texture_vert, 2, 32 },
@@ -393,6 +470,36 @@ inline constexpr ProgramUniformTable kProgramUniformTables[] = {
           { kSlots_slow_time_vert, 1, 16 },
       // frag
           { kSlots_slow_time_frag, 0, 0 }, },
+    { "shrub",
+      // vert
+          { kSlots_shrub_vert, 8, 224 },
+      // frag
+          { kSlots_shrub_frag, 4, 64 }, },
+    { "tie_wind",
+      // vert
+          { kSlots_tie_wind_vert, 6, 144 },
+      // frag
+          { kSlots_tie_wind_frag, 4, 64 }, },
+    { "sprite3_3d",
+      // vert
+          { kSlots_sprite3_3d_vert, 17, 1760 },
+      // frag
+          { kSlots_sprite3_3d_frag, 2, 32 }, },
+    { "car_texture_layer",
+      // vert
+          { kSlots_car_texture_layer_vert, 0, 0 },
+      // frag
+          { kSlots_car_texture_layer_frag, 2, 32 }, },
+    { "motion_blur",
+      // vert
+          { kSlots_motion_blur_vert, 0, 0 },
+      // frag
+          { kSlots_motion_blur_frag, 4, 64 }, },
+    { "movie_yuv",
+      // vert
+          { kSlots_movie_yuv_vert, 1, 16 },
+      // frag
+          { kSlots_movie_yuv_frag, 1, 16 }, },
 };
 
 }  // namespace dkgl

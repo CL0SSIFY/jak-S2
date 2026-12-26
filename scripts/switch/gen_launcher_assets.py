@@ -24,7 +24,7 @@ SW = os.path.join(ROOT, "game", "switch")
 OUT = os.path.join(SW, "launcher")
 FONT_DIRS = ["/usr/share/fonts/truetype/noto", "/usr/share/fonts/truetype/dejavu"]
 
-TILE_W, TILE_H = 456, 640  # == launcher_ui.cpp kTileW/kTileH
+TILE_W, TILE_H = 408, 572  # == launcher_ui.cpp kTileW/kTileH
 WHITE = (240, 243, 248)
 MUTED = (150, 156, 170)
 DARK = (20, 21, 24)
@@ -33,6 +33,7 @@ GAMES = [
     ("jak1", "Jak and Daxter: The Precursor Legacy", "Naughty Dog · 2001", (245, 130, 32)),
     ("jak2", "Jak II", "Naughty Dog · 2003", (150, 60, 200)),
     ("jak3", "Jak 3", "Naughty Dog · 2004", (45, 95, 225)),
+    ("jakx", "Jak X: Combat Racing", "Naughty Dog · 2005", (205, 40, 40)),
 ]
 
 
@@ -80,11 +81,20 @@ def fallback_tile(gid, title, accent):
         top = tuple(int(c * 0.55) for c in accent)
         bot = tuple(int(c * 0.18) for c in accent)
         d.line([(0, y), (TILE_W, y)], fill=tuple(int(a + (b - a) * t) for a, b in zip(top, bot)) + (255,))
-    lg = logo_rgba(gid, 300)
-    im.alpha_composite(lg, ((TILE_W - 300) // 2, 120))
+    if gid == "jakx":  # no logo file: a plain "X" over a chequered strip
+        q = 34
+        for r in range(2):
+            for c in range(TILE_W // q):
+                if (r + c) % 2 == 0:
+                    d.rectangle([c * q, 330 + r * q, (c + 1) * q - 1, 330 + (r + 1) * q - 1], fill=(255, 255, 255, 255))
+        x = text_img("X", font(True, 230), WHITE)
+        im.alpha_composite(x, ((TILE_W - x.width) // 2, 20))
+    else:
+        lg = logo_rgba(gid, 270)
+        im.alpha_composite(lg, ((TILE_W - 270) // 2, 105))
     short = title.split(":")[0]
     ti = text_img(short, font(True, 46), WHITE)
-    im.alpha_composite(ti, ((TILE_W - ti.width) // 2, 470))
+    im.alpha_composite(ti, ((TILE_W - ti.width) // 2, 425))
     return im
 
 

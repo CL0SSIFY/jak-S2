@@ -8,6 +8,7 @@ add_executable(goalc-test
         ${CMAKE_CURRENT_LIST_DIR}/test_goos.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_listener_deci2.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_kernel_jak1.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_kernel_format_tags.cpp
         ${CMAKE_CURRENT_LIST_DIR}/all_jak1_symbols.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_type_system.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_emitter_x86.cpp
@@ -18,6 +19,7 @@ add_executable(goalc-test
         ${CMAKE_CURRENT_LIST_DIR}/test_emitter_arm64_alu.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_sky_blend.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_ring.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_hud_fold.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_buffer_pool.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_ocean_common.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_ocean_texture.cpp
@@ -27,8 +29,17 @@ add_executable(goalc-test
         ${CMAKE_CURRENT_LIST_DIR}/test_dkgl_state.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_etie_fill.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_proto_vis.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_sound_pause.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_loader_chunks.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_bug_fixes_195_200.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_level_neighbors.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_dk_upload_ring.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_thread_plan.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_shrub_replay.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_tie_replay.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_dk_jakx_replay.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_jakx_memcard.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/test_dk_index_ring.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_merc_replay.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_sprite_replay.cpp
         ${CMAKE_CURRENT_LIST_DIR}/test_dk_direct_replay.cpp

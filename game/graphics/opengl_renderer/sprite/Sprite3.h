@@ -13,6 +13,12 @@
 #include "game/graphics/opengl_renderer/sprite/GlowRenderer.h"
 #include "game/graphics/opengl_renderer/sprite/sprite_common.h"
 
+#if defined(__SWITCH__)
+namespace dksprite {
+struct LowresRun;
+}
+#endif
+
 class Sprite3 : public BucketRenderer {
  public:
   Sprite3(const std::string& name, int my_id);
@@ -38,6 +44,7 @@ class Sprite3 : public BucketRenderer {
   void distort_draw(SharedRenderState* render_state, ScopedProfilerNode& prof);
   void distort_draw_instanced(SharedRenderState* render_state, ScopedProfilerNode& prof);
   void distort_draw_common(SharedRenderState* render_state, ScopedProfilerNode& prof);
+  void distort_set_tex_uniforms(SharedRenderState* render_state, GLuint shader_id);
   void distort_setup_framebuffer_dims(SharedRenderState* render_state);
   void handle_sprite_frame_setup(DmaFollower& dma,
                                  GameVersion version,
@@ -63,8 +70,12 @@ class Sprite3 : public BucketRenderer {
   // void handle_mip(u64 val, SharedRenderState* render_state, ScopedProfilerNode& prof);
   void handle_zbuf(u64 val, SharedRenderState* render_state, ScopedProfilerNode& prof);
   void handle_clamp(u64 val, SharedRenderState* render_state, ScopedProfilerNode& prof);
+  void handle_test(u64 val, SharedRenderState* render_state, ScopedProfilerNode& prof);
   void handle_alpha(u64 val, SharedRenderState* render_state, ScopedProfilerNode& prof);
 
+#if defined(__SWITCH__)
+  dksprite::LowresRun pick_layer_run() const;
+#endif
   void flush_sprites(SharedRenderState* render_state, ScopedProfilerNode& prof, bool double_draw);
 
   GlowRenderer m_glow_renderer;

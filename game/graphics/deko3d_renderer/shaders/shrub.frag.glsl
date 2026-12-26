@@ -5,6 +5,8 @@ precision highp int;
 layout(std140, binding = 7) uniform FragParams {
   float alpha_min;
   float alpha_max;
+  float fade_bias;   // Jak X (AI-assisted): plants fade out with the distance, 0 = off
+  float fade_slope;
   vec4 fog_color;
   int gfx_hack_no_tex;
 };
@@ -26,6 +28,9 @@ void main() {
   } else {
     color = fragment_color;
   }
+
+  // 1 / gl_FragCoord.w = the depth from the camera
+  color.a *= clamp(1.0 + fade_bias - fade_slope / gl_FragCoord.w, 0.0, 1.0);
 
   if (color.a < alpha_min || color.a > alpha_max) {
     discard;

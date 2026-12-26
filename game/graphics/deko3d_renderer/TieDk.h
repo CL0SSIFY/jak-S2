@@ -50,6 +50,20 @@ inline constexpr int kJak3Buckets[10] = {
     jak3_lvl(jak3::BucketId::TIE_L0_TFRAG, jak3::BucketId::TIE_L1_TFRAG, 9),
 };
 inline constexpr int kJak3NumPasses = 10;
+// Jak X (AI-assisted): the same six buckets per level as jak3, 6 background levels. Only the
+// first viewport: split-screen frames are drawn by dkgl (see dkgl::jakx_native_frame).
+constexpr int jakx_lvl(jakx::BucketId a, jakx::BucketId b, int i) {
+  return (int)a + ((int)b - (int)a) * i;
+}
+inline constexpr int kJakXBuckets[6] = {
+    jakx_lvl(jakx::BucketId::TIE_L0_TFRAG_VP0, jakx::BucketId::TIE_L1_TFRAG_VP0, 0),
+    jakx_lvl(jakx::BucketId::TIE_L0_TFRAG_VP0, jakx::BucketId::TIE_L1_TFRAG_VP0, 1),
+    jakx_lvl(jakx::BucketId::TIE_L0_TFRAG_VP0, jakx::BucketId::TIE_L1_TFRAG_VP0, 2),
+    jakx_lvl(jakx::BucketId::TIE_L0_TFRAG_VP0, jakx::BucketId::TIE_L1_TFRAG_VP0, 3),
+    jakx_lvl(jakx::BucketId::TIE_L0_TFRAG_VP0, jakx::BucketId::TIE_L1_TFRAG_VP0, 4),
+    jakx_lvl(jakx::BucketId::TIE_L0_TFRAG_VP0, jakx::BucketId::TIE_L1_TFRAG_VP0, 5),
+};
+inline constexpr int kJakXNumPasses = 6;
 // jak2 draws the envmap categories from the separate ETIE_L{n}_TFRAG bucket (GL
 // Tie3AnotherCategory reuses this pass's camera), so each pass has TWO record ranges:
 // 2*pass = NORMAL + wind (at TIE_L{n}), 2*pass + 1 = envmap base + shine (at ETIE_L{n}).

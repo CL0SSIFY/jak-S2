@@ -432,9 +432,13 @@ std::unique_ptr<SoundBank> Loader::ParseBank(std::span<u8> bank) {
     }
     std::span<u8> midi_data(std::span<u8>(bank).subspan(fa.where[2].offset, fa.where[2].size));
 
-    return std::unique_ptr<SoundBank>(MusicBank::ReadBank(bank_data, sample_data, midi_data));
+    auto* music = MusicBank::ReadBank(bank_data, sample_data, midi_data);
+    music->m_loader = this;
+    return std::unique_ptr<SoundBank>(music);
   } else if (fourcc == snd::fourcc("SBlk")) {
-    return std::unique_ptr<SoundBank>(SFXBlock::ReadBlock(bank_data, sample_data));
+    auto* block = SFXBlock::ReadBlock(bank_data, sample_data);
+    block->m_loader = this;
+    return std::unique_ptr<SoundBank>(block);
   }
 
   return nullptr;

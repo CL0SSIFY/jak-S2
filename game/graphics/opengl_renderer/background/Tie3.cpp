@@ -303,26 +303,29 @@ bool Tie3::set_up_common_data_from_dma(DmaFollower& dma, SharedRenderState* rend
     return false;
   }
 
-  auto gs_test = dma.read_and_advance();
-  if (gs_test.size_bytes == 160) {
-  } else {
-    ASSERT(gs_test.size_bytes == 32);
+  // jak x has no per-frame tie bucket setup, the bucket starts with the pc data.
+  if (render_state->version != GameVersion::JakX) {
+    auto gs_test = dma.read_and_advance();
+    if (gs_test.size_bytes == 160) {
+    } else {
+      ASSERT(gs_test.size_bytes == 32);
 
-    auto tie_consts = dma.read_and_advance();
-    ASSERT(tie_consts.size_bytes == 9 * 16);
+      auto tie_consts = dma.read_and_advance();
+      ASSERT(tie_consts.size_bytes == 9 * 16);
+    }
+
+    auto mscalf = dma.read_and_advance();
+    ASSERT(mscalf.size_bytes == 0);
+
+    auto row = dma.read_and_advance();
+    ASSERT(row.size_bytes == 32);
+
+    auto next = dma.read_and_advance();
+    if (next.size_bytes == 32) {
+      next = dma.read_and_advance();
+    }
+    ASSERT(next.size_bytes == 0);
   }
-
-  auto mscalf = dma.read_and_advance();
-  ASSERT(mscalf.size_bytes == 0);
-
-  auto row = dma.read_and_advance();
-  ASSERT(row.size_bytes == 32);
-
-  auto next = dma.read_and_advance();
-  if (next.size_bytes == 32) {
-    next = dma.read_and_advance();
-  }
-  ASSERT(next.size_bytes == 0);
 
   auto pc_port_data = dma.read_and_advance();
   ASSERT(pc_port_data.size_bytes == sizeof(TfragPcPortData));
@@ -420,6 +423,19 @@ void Tie3::render_from_another(SharedRenderState* render_state,
     return;
   }
   draw_matching_draws_for_all_trees(lod(), m_common_data.settings, render_state, prof, category);
+}
+
+bool Tie3::has_category_draws(const SharedRenderState* render_state,
+                              tfrag3::TieCategory category) const {
+  if (!m_has_level || render_state->frame_idx != m_common_data.frame_idx) {
+    return false;
+  }
+  for (const auto& tree : m_trees.at(lod())) {
+    if (tree.category_draw_indices[(int)category] < tree.category_draw_indices[(int)category + 1]) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void Tie3::draw_matching_draws_for_all_trees(int geom,
@@ -523,6 +539,9 @@ void Tie3::setup_tree(int idx,
     tree.tod_valid = true;
     gfx::g_tod_recomputed++;
   }
+  // FIX 178 (AI-assisted): setup can run without a draw (Switch setup-only master), so give
+  // unit 0 back here; the draw path selects its own units again.
+  glActiveTexture(GL_TEXTURE0);
   const double fx_tod_ms = fx_tod_timer.getMs();
   gfx::g_tod_recompute_ms += fx_tod_ms;
 

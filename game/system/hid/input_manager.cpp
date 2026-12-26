@@ -174,16 +174,16 @@ void InputManager::refresh_device_list() {
       }
     }
 #if defined(__SWITCH__)
-    // Citron/HOS exposes eight controllers that all share one GUID
-    // (000038f853776974636820436f6e7400). The GUID-keyed port mapping above is "last one wins",
-    // so port 0 ended up on the eighth device while every real event arrives from the first --
-    // input was being delivered and then routed to a pad that never reports anything. With
-    // indistinguishable GUIDs there is nothing to disambiguate on, so pin port 0 to the first
-    // controller.
-    if (!m_available_controllers.empty()) {
-      m_controller_port_mapping[0] = 0;
-      if (m_data.find(0) == m_data.end()) {
-        m_data[0] = std::make_shared<PadData>();
+    // HOS always exposes eight controllers (player 1-8, connected or not) that all share one GUID
+    // (000038f853776974636820436f6e7400). The GUID-keyed port mapping above therefore puts all of
+    // them on the same port: port 0 ended up on the eighth device, and port 1 was never mapped at
+    // all, so player 2 had no input in split screen. There is nothing to disambiguate on, so use
+    // the console's own player order instead: controller N drives port N.
+    m_controller_port_mapping.clear();
+    for (int i = 0; i < (int)m_available_controllers.size(); i++) {
+      m_controller_port_mapping[i] = i;
+      if (m_data.find(i) == m_data.end()) {
+        m_data[i] = std::make_shared<PadData>();
       }
     }
 #endif

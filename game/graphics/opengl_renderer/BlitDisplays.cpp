@@ -1,6 +1,9 @@
 #include "BlitDisplays.h"
 
 #include <cmath>
+#ifdef __SWITCH__
+#include <unistd.h>
+#endif
 
 #include "common/log/log.h"
 
@@ -172,6 +175,10 @@ void BlitDisplays::render(DmaFollower& dma,
             }
           }
         } break;
+        case 0x16: {
+          ASSERT(data.size_bytes == sizeof(PcMotionBlur));
+          memcpy(&m_motion_blurs.emplace_back(), data.data, sizeof(PcMotionBlur));
+        } break;
       }
     }
   }
@@ -324,6 +331,87 @@ void BlitDisplays::draw_debug_window() {
   glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
   ImGui::Image((ImTextureID)(intptr_t)m_copier->texture(), ImVec2(w, h));
 #endif
+}
+
+void BlitDisplays::apply_motion_blur(SharedRenderState* render_state, ScopedProfilerNode& prof) {
+  if (m_motion_blurs.empty()) {
+    return;
+  }
+  const int fb_w = render_state->render_fb_w;
+  const int fb_h = render_state->render_fb_h;
+  auto& shader = render_state->shaders[ShaderId::MOTION_BLUR];
+
+  glDisable(GL_DEPTH_TEST);
+  glEnable(GL_BLEND);
+  glBlendEquation(GL_FUNC_ADD);
+  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+
+  for (const auto& blur : m_motion_blurs) {
+#ifdef __SWITCH__
+    // Switch (AI-assisted): blur a half-size copy into a small texture, then blend that over the
+    // frame with one read per pixel (motion_blur.frag, pixel = 0). The full-size blur with 16 reads
+    // took 4.8 of ~25 GPU ms on the Switch 1. The PS2 blurred a 256 pixel wide copy.
+    auto& copier = m_motion_copier;
+    copier.copy_scaled_now(fb_w, fb_h, render_state->render_fb, fb_w / 2, fb_h / 2);
+#else
+    auto& copier = m_blur_new_copier;
+    copier.copy_now(fb_w, fb_h, render_state->render_fb);
+#endif
+    glBindFramebuffer(GL_FRAMEBUFFER, render_state->render_fb);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, copier.texture());
+
+    const float x = (float)blur.min_x / blur.full_sx;
+    const float w = (float)blur.sx / blur.full_sx;
+    const float h = (float)blur.sy / blur.full_sy;
+    const float y = 1.f - (float)blur.min_y / blur.full_sy - h;
+    glViewport(std::lround(x * fb_w), std::lround(y * fb_h), std::lround(w * fb_w),
+               std::lround(h * fb_h));
+
+    shader.activate();
+    glUniform4f(glGetUniformLocation(shader.id(), "rect"), x, y, w, h);
+    glUniform2f(glGetUniformLocation(shader.id(), "pixel"), blur.direction / blur.blur_sx,
+                blur.direction / blur.blur_sy);
+    glUniform2f(glGetUniformLocation(shader.id(), "blur_size"), blur.blur_sx, blur.blur_sy);
+    glUniform1f(glGetUniformLocation(shader.id(), "amount"), blur.amount);
+#ifdef __SWITCH__
+    // Switch 1, one view: a quarter of the width (320 of 1280) is still finer than the PS2. A split
+    // screen view would get less than the PS2 had, so it keeps the half size.
+    int divider = 2;
+#ifndef __SWITCH2__
+    static const bool s_half = access("sdmc:/switch/jakx/gk_dk_blurhalf.txt", F_OK) == 0;
+    if (!s_half && blur.sx == blur.full_sx && blur.sy == blur.full_sy) {
+      divider = 4;
+    }
+#endif
+    const int half_w = fb_w / divider, half_h = fb_h / divider;
+    if (!m_motion_blurred || m_motion_blurred->width() != half_w ||
+        m_motion_blurred->height() != half_h) {
+      m_motion_blurred = std::make_unique<FramebufferTexturePair>(half_w, half_h,
+                                                                  GL_UNSIGNED_INT_8_8_8_8_REV);
+      glBindTexture(GL_TEXTURE_2D, m_motion_blurred->texture());
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glBindTexture(GL_TEXTURE_2D, copier.texture());
+    }
+    {
+      FramebufferTexturePairContext half(*m_motion_blurred);
+      glViewport(std::lround(x * half_w), std::lround(y * half_h), std::lround(w * half_w),
+                 std::lround(h * half_h));
+      glDisable(GL_BLEND);
+      glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);  // the alpha is the blend strength
+      m_fullscreen_tex_draw.draw_bound_shader(prof);
+      glEnable(GL_BLEND);
+    }
+    glBindTexture(GL_TEXTURE_2D, m_motion_blurred->texture());
+    glUniform2f(glGetUniformLocation(shader.id(), "pixel"), 0.f, 0.f);
+#endif
+    m_fullscreen_tex_draw.draw_bound_shader(prof);
+  }
+  m_motion_blurs.clear();
+  glViewport(0, 0, fb_w, fb_h);
 }
 
 void BlitDisplays::apply_color_filter(SharedRenderState* render_state, ScopedProfilerNode& prof) {

@@ -8,7 +8,12 @@
 
 #include "fmt/format.h"
 #if defined(__SWITCH__)
+#include "game/graphics/deko3d_renderer/SpriteDk.h"
 #include "game/switch/imgui_stub.h"
+namespace dkgl {
+bool particle_layer_begin(float cover);  // dkgl_frame.cpp
+void particle_layer_end();
+}  // namespace dkgl
 #else
 #include "third-party/imgui/imgui.h"
 #endif
@@ -172,14 +177,23 @@ void Sprite3::handle_sprite_frame_setup(DmaFollower& dma,
                                         ScopedProfilerNode& /*prof*/) {
   // first is some direct data
   auto direct_data = dma.read_and_advance();
-  ASSERT(direct_data.size_bytes == 3 * 16);
-  memcpy(m_sprite_direct_setup, direct_data.data, 3 * 16);
-  ASSERT(m_sprite_direct_setup[0] == 0x2000000000008001);
-  ASSERT(m_sprite_direct_setup[1] == 0xEEEEEEEEEEEEEEEE);
-  ASSERT(m_sprite_direct_setup[2] == 0x000000000005126B);
-  ASSERT(m_sprite_direct_setup[3] == 0x0000000000000047);
-  ASSERT(m_sprite_direct_setup[4] == 0x0000000000000005);
-  ASSERT(m_sprite_direct_setup[5] == 0x0000000000000008);
+  if (version == GameVersion::JakX) {
+    ASSERT(direct_data.size_bytes == 2 * 16);
+    memcpy(m_sprite_direct_setup, direct_data.data, 2 * 16);
+    ASSERT(m_sprite_direct_setup[0] == 0x1000000000008001);
+    ASSERT(m_sprite_direct_setup[1] == 0xEEEEEEEEEEEEEEEE);
+    ASSERT(m_sprite_direct_setup[2] == 0x0000000000000005);
+    ASSERT(m_sprite_direct_setup[3] == 0x0000000000000008);
+  } else {
+    ASSERT(direct_data.size_bytes == 3 * 16);
+    memcpy(m_sprite_direct_setup, direct_data.data, 3 * 16);
+    ASSERT(m_sprite_direct_setup[0] == 0x2000000000008001);
+    ASSERT(m_sprite_direct_setup[1] == 0xEEEEEEEEEEEEEEEE);
+    ASSERT(m_sprite_direct_setup[2] == 0x000000000005126B);
+    ASSERT(m_sprite_direct_setup[3] == 0x0000000000000047);
+    ASSERT(m_sprite_direct_setup[4] == 0x0000000000000005);
+    ASSERT(m_sprite_direct_setup[5] == 0x0000000000000008);
+  }
 
   // next would be the program, but it's 0 size on the PC and isn't sent.
 
@@ -451,6 +465,12 @@ void Sprite3::render_jak2(DmaFollower& dma,
     return;
   }
 
+  if (render_state->version == GameVersion::JakX) {
+    auto viewport_setup = dma.read_and_advance();
+    ASSERT(viewport_setup.vifcode1().kind == VifCode::Kind::DIRECT);
+    ASSERT(viewport_setup.size_bytes == 4 * 16);
+  }
+
   // Before anything else, some directrenderer DMA might have been sent
   {
     auto child = prof.make_scoped_child("direct");
@@ -610,6 +630,53 @@ void Sprite3::draw_debug_window() {
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Render (for real)
 
+#if defined(__SWITCH__)
+// The run of consecutive draws that a separate layer reproduces and that covers the most screen.
+dksprite::LowresRun Sprite3::pick_layer_run() const {
+  static_assert(sizeof(dksprite::Vertex) == sizeof(SpriteVertex3D));
+  dksprite::SpriteVertParams p;
+  memset(&p, 0, sizeof(p));
+  memcpy(p.hvdf_offset, m_3d_matrix_data.hvdf_offset.data(), 16);
+  memcpy(p.camera, m_3d_matrix_data.camera.data(), 64);
+  memcpy(p.basis_x, m_frame_data.basis_x.data(), 16);
+  memcpy(p.basis_y, m_frame_data.basis_y.data(), 16);
+  memcpy(p.xy_array, m_frame_data.xy_array[0].data(), sizeof(p.xy_array));
+  memcpy(p.xyz_array, m_frame_data.xyz_array[0].data(), sizeof(p.xyz_array));
+  p.consts0[0] = m_frame_data.pfog0;
+  p.consts0[3] = m_frame_data.min_scale;
+  p.consts1[0] = m_frame_data.max_scale;
+  p.consts1[1] = m_frame_data.deg_to_rad;
+
+  dksprite::LowresRun best, cur;
+  size_t i = 0;
+  for (const auto bucket : m_bucket_list) {
+    DrawMode mode;
+    mode.as_int() = bucket->key & 0xffffffff;
+    const auto blend = mode.get_alpha_blend();
+    if (mode.get_depth_write_enable() || !mode.get_ab_enable() ||
+        (blend != DrawMode::AlphaBlend::SRC_DST_SRC_DST &&
+         blend != DrawMode::AlphaBlend::SRC_0_SRC_DST &&
+         blend != DrawMode::AlphaBlend::SRC_0_FIX_DST)) {
+      cur = dksprite::LowresRun();
+    } else {
+      if (cur.count == 0) {
+        cur.first = i;
+      }
+      cur.count++;
+      for (size_t k = 0; k + 4 < bucket->ids.size(); k += 5) {
+        cur.cover +=
+            dksprite::sprite_cover(p, (const dksprite::Vertex*)&m_vertices_3d[bucket->ids[k]]);
+      }
+      if (best.count == 0 || cur.cover >= best.cover) {
+        best = cur;
+      }
+    }
+    i++;
+  }
+  return best;
+}
+#endif
+
 void Sprite3::flush_sprites(SharedRenderState* render_state,
                             ScopedProfilerNode& prof,
                             bool double_draw) {
@@ -636,8 +703,29 @@ void Sprite3::flush_sprites(SharedRenderState* render_state,
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx_offset * sizeof(u32), m_index_buffer_data.data(),
                GL_STREAM_DRAW);
 
+#if defined(__SWITCH__)
+  // Jak X (AI-assisted): smoke and explosions close to the camera cover the screen many times (up
+  // to 70 ms on the Switch 1), so heavy runs are drawn into a low-res layer, as in jak1 and jak3.
+  dksprite::LowresRun layer;
+  if (render_state->version == GameVersion::JakX && !double_draw &&
+      m_my_id == (int)jakx::BucketId::PARTICLES_VP0) {
+    layer = pick_layer_run();
+  }
+  size_t draw_idx = 0;
+  bool in_layer = false;
+#endif
+
   // now do draws!
   for (const auto bucket : m_bucket_list) {
+#if defined(__SWITCH__)
+    if (in_layer && draw_idx == layer.first + layer.count) {
+      dkgl::particle_layer_end();
+      in_layer = false;
+    } else if (layer.count > 0 && draw_idx == layer.first) {
+      in_layer = dkgl::particle_layer_begin(layer.cover);
+    }
+    draw_idx++;
+#endif
     u32 tbp = bucket->key >> 32;
     DrawMode mode;
     mode.as_int() = bucket->key & 0xffffffff;
@@ -693,6 +781,12 @@ void Sprite3::flush_sprites(SharedRenderState* render_state,
     }
   }
 
+#if defined(__SWITCH__)
+  if (in_layer) {
+    dkgl::particle_layer_end();
+  }
+#endif
+
   m_sprite_buckets.clear();
   m_bucket_list.clear();
   m_last_bucket_key = UINT64_MAX;
@@ -740,6 +834,16 @@ void Sprite3::handle_zbuf(u64 val,
   ASSERT(x.zbp() == 448 || x.zbp() == 304);  // 304 for jak 2.
 
   m_current_mode.set_depth_write_enable(!x.zmsk());
+}
+
+void Sprite3::handle_test(u64 val,
+                          SharedRenderState* /*render_state*/,
+                          ScopedProfilerNode& /*prof*/) {
+  GsTest reg(val);
+  ASSERT(reg.zte());
+  m_current_mode.set_depth_test(reg.ztest());
+  m_current_mode.set_depth_write_enable(
+      !(reg.alpha_test_enable() && reg.alpha_test() == GsTest::AlphaTest::NEVER));
 }
 
 void Sprite3::handle_clamp(u64 val,
@@ -843,6 +947,8 @@ void Sprite3::do_block_common(SpriteMode mode,
     handle_tex1(adgif.tex1_data, render_state, prof);
     if (GsRegisterAddress(adgif.clamp_addr) == GsRegisterAddress::ZBUF_1) {
       handle_zbuf(adgif.clamp_data, render_state, prof);
+    } else if (GsRegisterAddress(adgif.clamp_addr) == GsRegisterAddress::TEST_1) {
+      handle_test(adgif.clamp_data, render_state, prof);
     } else {
       handle_clamp(adgif.clamp_data, render_state, prof);
     }

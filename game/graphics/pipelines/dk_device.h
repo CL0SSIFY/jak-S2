@@ -71,6 +71,15 @@ int display_buffer_max_level();
 //! Upload the boot splash (RGBA8, row-major, top row first). Copies the pixels.
 bool upload_splash(const unsigned char* rgba, int width, int height);
 
+//! FIX 186: texture uploads since the last call, and the time the CPU waited for them.
+struct UploadStats {
+  int uploads = 0;
+  int waits = 0;
+  double wait_ms = 0;
+  double max_wait_ms = 0;
+};
+UploadStats take_upload_stats();
+
 //! Result of a copy_to_gpu() call.
 struct CopyResult {
   bool ok = false;
@@ -104,6 +113,7 @@ constexpr int kGpuProfMax = 500;  // marks available to the profiler (units + 1 
 constexpr int kGpuMarks = kGpuProfBase + kGpuProfMax + 1;
 void gpu_mark(int i);
 double gpu_mark_ms(int i);
+unsigned rec_slice();  // the command slice being recorded (0..2); gpu_mark_ms is its last frame
 //! T83: hardware tick counter (armGetSystemTick) and tick difference in ms, for callers
 //! that cannot include <switch.h> (its u128 typedef clashes with common/common_types.h).
 uint64_t tick_now();

@@ -6,7 +6,6 @@
 #if defined(__SWITCH__) || defined(DK_HOST_REPLAY)
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +21,7 @@
 #include "common/versions/versions.h"  // §7.2 phase 1: set_game pick
 
 #include "game/graphics/deko3d_renderer/dk_buffer_pool.h"
+#include "game/graphics/deko3d_renderer/dk_index_ring.h"
 #include "game/graphics/deko3d_renderer/dk_proto_vis.h"
 #include "game/graphics/deko3d_renderer/dk_texture_gpu.h"
 #include "game/graphics/opengl_renderer/background/background_common.h"
@@ -49,7 +49,6 @@ namespace {
 
 constexpr uint32_t kMaxDraws = 500;  // village1 = 47; small: shares the frame cmd slice with tfrag
 constexpr int kTodColors = 8192;      // Shrub TIME_OF_DAY_COLOR_COUNT (same as tfrag)
-constexpr int kIdxSlots = 3;          // index ring slots, same reason as TFragmentDk.cpp
 
 struct Captured {
   TfragPcPortData pc;
@@ -58,7 +57,7 @@ struct Captured {
 };
 // §7.2 phase 1 (jak2) / J3 (jak3): per-game bucket pick (defaults to jak1, like
 // dkgl_frame.cpp). s_jak2_style = the gen-2 DMA shape (jak2 AND jak3): proto-vis packet
-// after the pc data, frustum shrub culling, no CALL head.
+// after the pc data, no CALL head.
 const int* s_buckets = dkshrub::kJak1Buckets;
 int s_pass_count = dkshrub::kNumPasses;
 bool s_jak2_style = false;
@@ -92,38 +91,8 @@ bool walk_bucket(const void* data, uint32_t slot, uint32_t next, Captured* out) 
   return true;
 }
 
-// ---- index ring (copy of TFragmentDk.cpp's, own slots) ----
-struct IdxSlot {
-  dkpool::PoolBuffer pb;
-  uint32_t used = 0;
-  uint32_t want = 0;
-};
-// AI-assisted: shrubs have no visibility structure in the fr3 ("todo some visibility structure"),
-// so the GL path draws every shrub of the level every frame. Here each draw's strips are sorted
-// spatially (Morton order of the strip centres) at first use and grouped into chunks of ~kChunkIdx
-// indices with a bounding sphere; per frame only chunks whose sphere is inside the frustum are
-// copied into the index ring. Flag sdmc:/gk_noshrubcull.txt draws every chunk (old behaviour).
-struct ShrubChunk {
-  uint32_t begin = 0;  // into TreeIdxCache::sorted
-  uint32_t count = 0;
-  math::Vector4f sphere;
-};
-struct TreeIdxCache {
-  uint64_t load_id = ~0ull;
-  std::vector<u32> sorted;  // strips regrouped by chunk, each strip ends with a restart index
-  std::vector<std::vector<ShrubChunk>> chunks;  // per draw
-  // FIX 164 (AI-assisted, Switch perf): the chunk build is resumable at draw
-  // granularity so a streamed-in tree can never hitch the frame (it used to cost
-  // 20-73 ms inline in build_frame in the wasteland, the max-frame spikes). An
-  // unfinished build keeps load_id unset, so the tree is skipped until it finishes.
-  uint64_t build_load_id = ~0ull;
-  size_t built_draws = 0;
-  double build_ms = 0.0;
-};
-constexpr uint32_t kChunkIdx = 600;
-constexpr u32 kRestart = 0xFFFFFFFFu;
-// FIX 164: per-frame CPU budget (ms) for resumable chunk builds, shared by all trees.
-constexpr double kShrubBuildBudgetMs = 2.5;
+dkidx::IndexRing s_ring(1u << 20);  // FIX 193
+uint32_t s_build = 0;
 
 bool shrub_cull_enabled() {
 #if defined(__SWITCH__)
@@ -145,158 +114,47 @@ bool shrub_dist_cull_enabled() {
 #endif
 }
 
-uint32_t morton3(uint32_t x, uint32_t y, uint32_t z) {
-  auto spread = [](uint32_t v) {
-    v &= 0x3ff;
-    v = (v | (v << 16)) & 0x030000ff;
-    v = (v | (v << 8)) & 0x0300f00f;
-    v = (v | (v << 4)) & 0x030c30c3;
-    v = (v | (v << 2)) & 0x09249249;
-    return v;
+// ---- Jak X (AI-assisted): plant distances ----
+// The PS2 faded every plant type out between its near-plane and far-plane (75-300 m on most tracks).
+// The PC port draws all of them up to the horizon: up to 740,000 triangles and 7.6 ms per frame on
+// the Switch 1. The fade is in shrub.frag.glsl; chunks that are fully faded out are not drawn.
+struct PlantDist {
+  float fade_start = 0.f, gone = 0.f;  // game units, unscaled; gone = 0: no limit
+};
+bool s_jakx = false;
+float s_dist_scale = 1.5f;
+const std::unordered_map<std::string, PlantDist>& plant_table() {
+  struct Row {
+    const char* name;
+    float near_m, far_m;
   };
-  return spread(x) | (spread(y) << 1) | (spread(z) << 2);
-}
-
-// FIX 164 (AI-assisted, Switch perf): the chunk sort used to run all at once the first
-// time a streamed-in tree was seen -- 20-73 ms inline in build_frame in the wasteland
-// (the max-frame spikes while driving). Same chunking as before, but resumable at draw
-// granularity under a per-frame budget shared by every tree: an unfinished build leaves
-// load_id unset, the tree stays invisible a few frames, and no frame eats the whole sort.
-bool build_shrub_chunks_step(const tfrag3::ShrubTree& tree,
-                             uint64_t load_id,
-                             TreeIdxCache* out,
-                             double budget_ms,
-                             double* spent_ms) {
-  if (out->build_load_id != load_id || out->chunks.size() != tree.static_draws.size()) {
-    out->build_load_id = load_id;
-    out->built_draws = 0;
-    out->build_ms = 0.0;
-    out->sorted.clear();
-    out->sorted.reserve(tree.indices.size() + tree.indices.size() / 8);
-    out->chunks.assign(tree.static_draws.size(), {});
-  }
-  struct Strip {
-    uint32_t start, len;
-    float mn[3], mx[3];
-    uint32_t key;
+  static const Row kRows[] = {
+#include "game/graphics/deko3d_renderer/shrub_dist_jakx.inc"
   };
-  const auto& verts = tree.unpacked.vertices;
-  std::vector<Strip> strips;
-  const auto t0 = std::chrono::steady_clock::now();
-  while (out->built_draws < tree.static_draws.size()) {
-    const size_t di = out->built_draws;
-    const auto& d = tree.static_draws[di];
-    const u32* in = tree.indices.data() + d.first_index_index;
-    const uint32_t n = d.num_indices;
-    strips.clear();
-    bool bad = false;
-    float gmn[3] = {1e30f, 1e30f, 1e30f}, gmx[3] = {-1e30f, -1e30f, -1e30f};
-    for (uint32_t i = 0; i < n && !bad;) {
-      if (in[i] == kRestart) {
-        i++;
-        continue;
-      }
-      Strip st{i, 0, {1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}, 0};
-      while (i < n && in[i] != kRestart) {
-        if (in[i] >= verts.size()) {
-          bad = true;
-          break;
-        }
-        const auto& v = verts[in[i]];
-        const float p[3] = {v.x, v.y, v.z};
-        for (int c = 0; c < 3; c++) {
-          st.mn[c] = std::min(st.mn[c], p[c]);
-          st.mx[c] = std::max(st.mx[c], p[c]);
-        }
-        i++;
-      }
-      st.len = i - st.start;
-      for (int c = 0; c < 3; c++) {
-        gmn[c] = std::min(gmn[c], 0.5f * (st.mn[c] + st.mx[c]));
-        gmx[c] = std::max(gmx[c], 0.5f * (st.mn[c] + st.mx[c]));
-      }
-      strips.push_back(st);
+  static const auto s_table = [] {
+    std::unordered_map<std::string, PlantDist> out;
+    for (const Row& r : kRows) {
+      out[r.name] = {r.near_m * 4096.f, r.far_m * 4096.f};
     }
-    auto& dc = out->chunks[di];
-    if (bad || strips.empty()) {
-      // unknown geometry: copy the draw as it is, one chunk that is always visible
-      ShrubChunk c;
-      c.begin = (uint32_t)out->sorted.size();
-      out->sorted.insert(out->sorted.end(), in, in + n);
-      c.count = n;
-      c.sphere = math::Vector4f(0.f, 0.f, 0.f, 1e30f);
-      dc.push_back(c);
-      continue;
-    }
-    for (auto& st : strips) {
-      uint32_t q[3];
-      for (int c = 0; c < 3; c++) {
-        const float span = std::max(gmx[c] - gmn[c], 1.f);
-        const float t = (0.5f * (st.mn[c] + st.mx[c]) - gmn[c]) / span;
-        q[c] = (uint32_t)std::min(1023.f, std::max(0.f, t * 1023.f));
-      }
-      st.key = morton3(q[0], q[1], q[2]);
-    }
-    std::sort(strips.begin(), strips.end(),
-              [](const Strip& a, const Strip& b) { return a.key < b.key; });
-    size_t k = 0;
-    while (k < strips.size()) {
-      ShrubChunk c;
-      c.begin = (uint32_t)out->sorted.size();
-      float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
-      while (k < strips.size() && (c.count == 0 || c.count < kChunkIdx)) {
-        const Strip& st = strips[k++];
-        out->sorted.insert(out->sorted.end(), in + st.start, in + st.start + st.len);
-        out->sorted.push_back(kRestart);
-        c.count += st.len + 1;
-        for (int a = 0; a < 3; a++) {
-          mn[a] = std::min(mn[a], st.mn[a]);
-          mx[a] = std::max(mx[a], st.mx[a]);
-        }
-      }
-      const float cx = 0.5f * (mn[0] + mx[0]), cy = 0.5f * (mn[1] + mx[1]),
-                  cz = 0.5f * (mn[2] + mx[2]);
-      const float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
-      // small padding: the vertex shader may displace nothing, but be safe against rounding
-      c.sphere = math::Vector4f(cx, cy, cz, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz) * 1.02f + 16.f);
-      dc.push_back(c);
-    }
-    out->built_draws++;
-    const double ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - t0)
-                          .count();
-    if (ms >= budget_ms && out->built_draws < tree.static_draws.size()) {
-      out->build_ms += ms;
-      *spent_ms = ms;
-      return false;  // budget used: finish on a later frame, the tree stays invisible
-    }
-  }
-  const double ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - t0)
-                        .count();
-  out->build_ms += ms;
-  *spent_ms = ms;
-  return true;
+    return out;
+  }();
+  return s_table;
 }
-std::unordered_map<const void*, TreeIdxCache> s_tree_idx;
-IdxSlot s_idx[kIdxSlots];
-uint32_t s_build = 0;
-
-IdxSlot* ring_begin() {
-  IdxSlot* s = &s_idx[s_build % kIdxSlots];
-  s->used = 0;
-  dkpool::BufferPool* pool = dkdev::buffer_pool();
-  const uint32_t need = std::max<uint32_t>(1u << 20, s->want + s->want / 2);
-  if (pool && (!s->pb.ok() || s->pb.capacity < s->want)) {
-    if (s->pb.ok()) {
-      pool->release(s->pb.id);
+struct TreeDist {
+  uint64_t load_id = UINT64_MAX;
+  std::vector<PlantDist> protos;
+};
+std::unordered_map<const tfrag3::ShrubTree*, TreeDist> s_tree_dist;
+const std::vector<PlantDist>& tree_distances(const LevelData* ld, const tfrag3::ShrubTree& tree) {
+  TreeDist& d = s_tree_dist[&tree];
+  if (d.load_id != ld->load_id || d.protos.size() != tree.proto_names.size()) {
+    d.load_id = ld->load_id;
+    d.protos.assign(tree.proto_names.size(), {});
+    for (size_t i = 0; i < tree.proto_names.size(); i++) {
+      dkshrub::plant_distance(tree.proto_names[i], &d.protos[i].fade_start, &d.protos[i].gone);
     }
-    s->pb = pool->acquire(need);
-    switch_run_logf("[dk] shrub index ring slot %u: %u KB %s", s_build % kIdxSlots, need >> 10,
-                    s->pb.ok() ? "ok" : "FAILED");
   }
-  s->want = 0;
-  return s;
+  return d.protos;
 }
 
 // ---- time-of-day palettes (copy of TFragmentDk.cpp's, keyed by ShrubTree) ----
@@ -364,6 +222,20 @@ void tod_evict_unused() {
 
 namespace dkshrub {
 
+void set_distance_scale(float scale) {
+  s_dist_scale = scale;
+}
+
+bool plant_distance(const std::string& proto, float* fade_start, float* gone) {
+  const auto it = plant_table().find(proto);
+  if (it == plant_table().end()) {
+    return false;
+  }
+  *fade_start = it->second.fade_start;
+  *gone = it->second.gone;
+  return true;
+}
+
 void capture_chain(const void* data, uint32_t start_offset) {
   for (auto& c : s_cap) {
     c.valid = false;
@@ -430,10 +302,8 @@ void build_frame(Loader* loader) {
     return;
   }
   s_build++;
-  IdxSlot* ring = ring_begin();
-  // FIX 164: every first-seen tree this frame draws from this shared build budget; once
-  // it is spent, still-unbuilt trees just wait a frame (no hitch, no 20-73 ms spike).
-  double build_budget = kShrubBuildBudgetMs;
+  dkpool::BufferPool* pool = dkdev::buffer_pool();
+  s_ring.begin(pool);
   static std::vector<std::pair<int, int>> groups;
   static std::vector<u32> idx;
 
@@ -449,7 +319,8 @@ void build_frame(Loader* loader) {
     const uint8_t cam_idx = (uint8_t)s_frame.cams.size();
     dktf::CamParams cp;
     memcpy(cp.camera, cam.camera, sizeof(cp.camera));
-    const auto pcm = make_new_cam_mat(cam.rot, cam.perspective, cam.fog.x(), cam.hvdf_off.z());
+    auto pcm = make_new_cam_mat(cam.rot, cam.perspective, cam.fog.x(), cam.hvdf_off.z());
+    dktf::jakx_camera_offset(&pcm, cam.hvdf_off);
     memcpy(cp.pc_camera, pcm.data(), sizeof(cp.pc_camera));
     cp.hvdf_off = cam.hvdf_off;
     cp.trans = cam.trans;
@@ -494,32 +365,33 @@ void build_frame(Loader* loader) {
       if (tod == 0) {
         continue;
       }
-      TreeIdxCache& ic = s_tree_idx[&tree];
-      if (ic.load_id != ld->load_id || ic.chunks.size() != tree.static_draws.size()) {
-        double spent = 0.0;
-        const bool built = build_shrub_chunks_step(tree, ld->load_id, &ic, build_budget, &spent);
-        build_budget -= spent;
-        if (!built) {
-          continue;  // FIX 164: invisible until the build finishes (a few frames), no hitch
-        }
-        ic.load_id = ld->load_id;
-        size_t nch = 0;
-        for (const auto& dc : ic.chunks) {
-          nch += dc.size();
-        }
-        switch_run_logf("[dk] shrub chunks: %zu draws, %zu chunks, %zu idx, built in %.1f ms",
-                        tree.static_draws.size(), nch, ic.sorted.size(), ic.build_ms);
+      // FIX 193: made by the loader thread, so the plants are there on the level's first frame.
+      if (t >= ld->dk_prep.shrub.size() ||
+          ld->dk_prep.shrub[t].chunks.size() != tree.static_draws.size()) {
+        s_frame.dropped += (uint32_t)tree.static_draws.size();
+        continue;
       }
-      const bool cull =
-          s_jak2_style && shrub_cull_enabled();  // jak1 keeps drawing every chunk
+      const dkprep::ShrubTreeChunks& ic = ld->dk_prep.shrub[t];
+      // FIX 191 (AI-assisted, Switch perf): jak1 too. Its shrub packet carries the same camera
+      // planes as tie (add-pc-tfrag3-data), which already culls with them. Before, jak1 drew every
+      // plant of both levels each frame (village2 + rolling: 5 ms GPU, 2.7 ms CPU).
+      const bool cull = shrub_cull_enabled();
       groups.resize(tree.static_draws.size());
       if (idx.size() < ic.sorted.size()) {
         idx.resize(ic.sorted.size());
       }
+      const std::vector<PlantDist>* dist =
+          s_jakx && s_dist_scale > 0.f && grad_w > 1e-6f ? &tree_distances(ld, tree) : nullptr;
+      auto plant_dist = [&](size_t di) {
+        const u16 proto = tree.static_draws[di].proto_idx;
+        return dist && proto < dist->size() ? (*dist)[proto] : PlantDist();
+      };
       u32 n = 0;
       for (size_t di = 0; di < tree.static_draws.size(); di++) {
         const uint32_t first = n;
-        for (const ShrubChunk& c : ic.chunks[di]) {
+        // in the shader's depth: clip w = distance along the view * grad_w
+        const float gone = plant_dist(di).gone * s_dist_scale * grad_w;
+        for (const dkprep::ShrubChunk& c : ic.chunks[di]) {
           bool keep = !cull || sphere_in_view_ref(c.sphere, cam.planes);
           if (keep && fog_cull) {
             // max f over the chunk = f(center) + r * |grad f|: past fog saturation,
@@ -531,23 +403,33 @@ void build_frame(Loader* loader) {
                             c.sphere.w() * grad_w;
             keep = f > fog_min;
           }
+          if (keep && gone > 0.f) {
+            const float dx = c.sphere.x() - cp.trans.x();
+            const float dy = c.sphere.y() - cp.trans.y();
+            const float dz = c.sphere.z() - cp.trans.z();
+            const float depth = -(fw3 + fw0 * dx + fw1 * dy + fw2 * dz);
+            keep = depth - c.sphere.w() * grad_w < gone;
+          }
           if (keep) {
             memcpy(&idx[n], &ic.sorted[c.begin], c.count * sizeof(u32));
             n += c.count;
+            s_frame.tris += c.tris;
           }
         }
         groups[di] = {(int)first, (int)(n - first)};
       }
       const auto& gr = groups;
       const uint32_t bytes = n * 4;
-      ring->want += bytes;
-      if (!ring->pb.ok() || ring->used + bytes > ring->pb.capacity) {
-        s_frame.dropped += (uint32_t)tree.static_draws.size();
-        continue;  // ring_begin grows the slot next time this slot comes round
+      if (n == 0) {
+        continue;
       }
-      const uint32_t base = ring->used;
-      memcpy(ring->pb.cpu + base, idx.data(), bytes);
-      ring->used += (bytes + 255) & ~255u;
+      uint64_t idx_gpu = 0;
+      uint8_t* idx_cpu = s_ring.reserve(pool, bytes, &idx_gpu);
+      if (idx_cpu == nullptr) {
+        s_frame.dropped += (uint32_t)tree.static_draws.size();
+        continue;  // GPU memory pool full
+      }
+      memcpy(idx_cpu, idx.data(), bytes);
       const std::vector<u8>* pv = nullptr;
       if (s_jak2_style) {
         pv = &dkprotovis::update(&s_pv[&tree], ld->load_id, tree.proto_names,
@@ -570,7 +452,7 @@ void build_frame(Loader* loader) {
         dktf::DrawCmd c;
         c.vert_gpu = vb->gpu;
         c.vert_bytes = vb->capacity;
-        c.idx_gpu = ring->pb.gpu + base + (uint64_t)gr[i].first * 4;
+        c.idx_gpu = idx_gpu + (uint64_t)gr[i].first * 4;
         c.idx_count = (uint32_t)gr[i].second;
         if (draw.tree_tex_id < ld->textures.size()) {
           c.tex_id = ld->textures[draw.tree_tex_id];
@@ -580,12 +462,15 @@ void build_frame(Loader* loader) {
         c.cam = cam_idx;
         c.range = (uint8_t)b;  // §7.2 phase 1: record split tag
         dktf::fill_draw_state(draw.mode, &c);
+        const PlantDist pd = plant_dist(i);
+        if (pd.gone > pd.fade_start) {
+          c.fade_bias = pd.fade_start / (pd.gone - pd.fade_start);
+          c.fade_slope = 1.f / ((pd.gone - pd.fade_start) * s_dist_scale * grad_w);
+        }
         s_frame.draws.push_back(c);
-        s_frame.tris += draw.num_triangles;
       }
     }
   }
-  ring->want = std::max(ring->want, ring->used);
   tod_evict_unused();
 }
 
@@ -594,8 +479,12 @@ void build_frame(Loader* loader) {
 void set_game(GameVersion v) {
   // J3: jak3 shares jak2's shrub DMA shape (proto-vis packet, no CALL head), so the
   // gen-2 flag covers both.
-  s_jak2_style = v == GameVersion::Jak2 || v == GameVersion::Jak3;
-  if (v == GameVersion::Jak3) {
+  s_jakx = v == GameVersion::JakX;
+  s_jak2_style = v == GameVersion::Jak2 || v == GameVersion::Jak3 || v == GameVersion::JakX;
+  if (v == GameVersion::JakX) {
+    s_buckets = kJakXBuckets;
+    s_pass_count = kJakXNumPasses;
+  } else if (v == GameVersion::Jak3) {
     s_buckets = kJak3Buckets;
     s_pass_count = kJak3NumPasses;
   } else if (v == GameVersion::Jak2) {

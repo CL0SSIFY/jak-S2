@@ -16,6 +16,7 @@ constexpr u32 CONST_COLOR = 0x8001;  // T106 blend factor map (brief)
 // blend equations
 constexpr u32 FUNC_ADD = 0x8006, FUNC_SUBTRACT = 0x800A, FUNC_REVERSE_SUBTRACT = 0x800B;
 // caps
+constexpr u32 SCISSOR_BOX = 0x0C10, TEXTURE_WIDTH = 0x1000, TEXTURE_HEIGHT = 0x1001;
 constexpr u32 BLEND = 0x0BE2, DEPTH_TEST = 0x0B71, SCISSOR_TEST = 0x0C11;
 // dkgl review (AI-assisted): GL_PRIMITIVE_RESTART is 0x8F9D (0x8558 is the NV extension
 // enum), and this glad redefines it as GL_PRIMITIVE_RESTART_FIXED_INDEX (0x8D69) under some

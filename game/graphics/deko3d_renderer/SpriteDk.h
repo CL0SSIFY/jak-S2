@@ -165,6 +165,8 @@ struct DrawCmd {
   bool depth_write = false;
   uint8_t blend = 0;
   bool clamp_s = false, clamp_t = false, filt = false;
+  bool hud = false;    // HUD icon: always full resolution
+  float cover = 0.f;   // FIX 177: estimated screens' worth of pixels (0 when low-res is off)
 };
 
 struct FrameDraws {
@@ -250,8 +252,45 @@ u64 mode3_total();  // FIX 142 probe: cumulative rendermode-3 sprites since boot
 // screen_frac_end (1 = the whole screen) and are skipped beyond it. 0 = off (GL behaviour).
 void set_near_fade(float screen_frac_end);
 
+// ---- FIX 177 (AI-assisted): low-res particle layer (jak3) ----
+// Heavy particle frames (explosions, desert dust) are drawn into a transparent low-res layer that is
+// blended over the full-res frame. The layer has a fixed cost (depth copy + blend back), so it is
+// only used when the estimated particle coverage is large enough to win that back.
+enum class LowresMode { Off, Auto, Always };
+void set_lowres(LowresMode mode);
+LowresMode lowres_mode();
+// 0 (default) = by screen: 360 in handheld (720p), 540 docked (1080p). Else a fixed height.
+void set_lowres_height(int h);
+int lowres_height(int fb_h);
+// Fraction of the screen one sprite covers (CPU copy of sprite3.vert's corner maths, clipped to
+// the screen, near fade included). verts = the sprite's 4 vertices.
+float sprite_cover(const SpriteVertParams& p, const Vertex* verts);
+// Draws that a separate layer reproduces: no HUD, no depth write, alpha or additive blend.
+bool lowres_eligible(const DrawCmd& c);
+struct LowresRun {
+  size_t first = 0, count = 0;
+  float cover = 0.f;
+};
+// The contiguous run of eligible draws with the most coverage. One run = one blend back, and the
+// draw order against the full-res draws around it stays the game's.
+LowresRun pick_lowres_run(const std::vector<DrawCmd>& draws);
+// Does the layer save more pixels than it costs? was_on lowers the bar (no flip-flop).
+bool lowres_pays(float cover, int fb_w, int fb_h, bool was_on);
+// Jak X (AI-assisted): so much smoke that even the layer is too slow (60-88 screens were seen, up to
+// 91 ms on the Switch 1)? Then the layer is halved again. Never with a fixed height.
+bool lowres_extreme(float cover, bool was_extreme);
+// Tune the extreme-smoke thresholds (screens of overdraw): enter the 180p layer above `on`,
+// stay until coverage drops below `hold`. Lower = the layer halves sooner on dense smoke.
+void set_lowres_extreme(float on, float hold);
+
 // Switch only: records frame_draws() into the frame command buffer (dk_sprite_record.cpp).
 void record_world(int fb_w, int fb_h);
+// Jak X (AI-assisted, Switch only): the same layer for the GL Sprite3 that runs through dkgl.
+// prepare: at capture time; true = use the layer for `cover` screens of particles in this frame.
+// begin / end: around the draws, at record time.
+bool layer_prepare(float cover, int fb_w, int fb_h, int* layer_w, int* layer_h);
+void layer_begin();
+void layer_end(int fb_w, int fb_h);
 // #17 (AI-assisted, Switch only): early-Z shader for sprites without depth write (default on).
 void set_early_z(bool on);
 

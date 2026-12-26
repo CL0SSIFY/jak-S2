@@ -36,7 +36,11 @@ PROGRAMS = ["ocean_common", "ocean_envmap", "ocean_envmap_haze",
             "sprite_distort",
             # FIX 138: BlitDisplays' end-of-frame effects through dkgl -- FullScreenTexDraw
             # (zoom-blur old/new composite + the color filter) and SlowTimeEffect.
-            "simple_texture", "slow_time"]
+            "simple_texture", "slow_time",
+            # Jak X (AI-assisted): every world pass runs through dkgl (split screen draws each
+            # bucket once per viewport), plus the car paint layers and the speed blur.
+            "shrub", "tie_wind", "sprite3_3d", "car_texture_layer", "motion_blur",
+            "movie_yuv"]  # full-screen movies (GL MovieRenderer)
 
 HEIGHT_SCALE = "1.0"        # jak1 (Shader.cpp)
 SCISSOR_HEIGHT = "448.0"    # jak1 (Shader.cpp)
@@ -53,7 +57,9 @@ UNIFORM_RE = re.compile(
 # sampler `framebuffer_tex` (GL binds it on unit 0 via setup_opengl_from_draw_mode's
 # GL_TEXTURE0) -> binding 0 too.
 SAMPLER_RE = re.compile(
-    r"^[ \t]*uniform[ \t]+sampler2D[ \t]+(tex_T(\d+)|tex|framebuffer_tex)[ \t]*;", re.M)
+    r"^[ \t]*uniform[ \t]+sampler2D[ \t]+(tex_T(\d+)|tex|framebuffer_tex|tex_y|tex_u|tex_v)[ \t]*;",
+    re.M)
+NAMED_SAMPLERS = {"tex_u": 1, "tex_v": 2}  # MovieRenderer's glUniform1i units, others 0
 # conservative std140: every member a 16-byte slot; mat4 four slots
 SLOT = {"float": 16, "int": 16, "uint": 16, "bool": 16, "unsigned int": 16,
         "vec2": 16, "vec3": 16, "vec4": 16, "ivec2": 16, "ivec3": 16, "ivec4": 16,
@@ -122,7 +128,7 @@ def transform(src: str, stage: str, prog: str, locs: dict):
     src = UBO_BLOCK_RE.sub(ubo, src)
 
     def sampler(m):
-        n = int(m.group(2)) if m.group(2) is not None else 0
+        n = int(m.group(2)) if m.group(2) is not None else NAMED_SAMPLERS.get(m.group(1), 0)
         if not 0 <= n <= 31:  # DK_NUM_TEXTURE_BINDINGS; DirectRenderer uses tex_T20
             sys.exit(f"{prog}.{stage}: sampler {m.group(1)} binding {n} out of range")
         return f"layout(binding = {n}) uniform highp sampler2D {m.group(1)};"
@@ -144,8 +150,8 @@ def transform(src: str, stage: str, prog: str, locs: dict):
             block.append(f"  float _pad_{n}_{k};")
         table.append((n, off, SLOT[t]))
         off += SLOT[t]
-    if off > 256:
-        sys.exit(f"{prog}.{stage}: block size {off} > 256")
+    if off > 2304:  # kUniformShadowBytes (dkgl_program.cpp) minus the other stage
+        sys.exit(f"{prog}.{stage}: block size {off} > 2304")
     if VERSION_RE.search(src) is None:
         sys.exit(f"{prog}.{stage}: no #version 410 line")
     name = "VertParams" if stage == "vert" else "FragParams"

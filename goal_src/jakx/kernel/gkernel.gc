@@ -16,6 +16,8 @@
 (define-extern *null-process* process)
 (define-extern *vis-boot* symbol)
 (define-extern *listener-process* process)
+(define-extern view-get-real-active (function view))
+(define-extern view-print (function process object))
 (define-extern *active-pool* process-tree)
 (define-extern *default-level* level)
 
@@ -32,7 +34,7 @@
 (define *irx-version* (the-as binteger #x200000))
 
 (define *kernel-boot-mode* 'listener)
-(define *kernel-boot-level* #f)
+(define *kernel-boot-level* (the-as string #f))
 
 (define *deci-count* 0)
 
@@ -158,6 +160,8 @@
     "Get the start of the scratchpad. At least 64kB aligned."
     `(&+ (scratchpad-start) *fake-scratchpad-size*)
     )
+
+  (set! *scratch-top* (scratchpad-start))
   )
   (else
     (defmacro scratchpad-start ()
@@ -435,6 +439,9 @@
 (defmethod print ((this process))
   (cond
     ((and (-> this top-thread) (!= (-> this status) 'dead))
+     (if (nonzero? view-print)
+         (view-print this)
+         )
      (format #t "#<~A ~S ~A :state ~S " (-> this type) (-> this name) (-> this status) (if (-> this state)
                                                                                            (-> this state name)
                                                                                            )
@@ -1825,6 +1832,7 @@
       (let ((s5-0 *kernel-context*))
         (case (-> arg0 status)
           (('waiting-to-run 'suspended)
+           (profiler-start-event (-> arg0 name)) ;; og:preserve-this timing, as jak3 FIX 150
            (set! (-> s5-0 current-process) arg0)
            (cond
              ((logtest? (-> arg0 mask) (process-mask pause))
@@ -1845,6 +1853,7 @@
                )
              (when (= (-> arg0 status) 'dead)
                (set! (-> s5-0 current-process) #f)
+               (profiler-end-event)
                (return 'dead)
                )
              )
@@ -1858,6 +1867,7 @@
            (cond
              ((= (-> arg0 status) 'dead)
               (set! (-> s5-0 current-process) #f)
+              (profiler-end-event)
               'dead
               )
              (else
@@ -1872,11 +1882,13 @@
                 ;;  (format 0 "Finished Post | Proc ~A | C1: ~X C2: ~X C3: ~X C4: ~X~%" (-> arg0 name) (-> *canary-1*) (-> *canary-2*) (-> *canary-3*) (-> *canary-4*))
                  (when (= (-> arg0 status) 'dead)
                    (set! (-> s5-0 current-process) #f)
-                   (return 'dead)
+                   (profiler-end-event)
+               (return 'dead)
                    )
                  (set! (-> arg0 status) 'suspended)
                  )
                (set! (-> s5-0 current-process) #f)
+               (profiler-end-event)
                #f
                )
              )
@@ -2522,6 +2534,10 @@
   (set! (-> this connection-list next1) #f)
   (set! (-> this connection-list prev1) #f)
   (set! (-> this main-thread) (new 'process 'cpu-thread this 'code 256 stack-pointer))
+  (if (nonzero? view-get-real-active)
+      (set! (-> this view) (view-get-real-active))
+      (set! (-> this view) #f)
+      )
   (change-parent this active-tree)
   )
 
@@ -2786,6 +2802,7 @@
     (set! (-> gp-0 status) 'ready)
     (set! (-> gp-0 pid) 1)
     (set! (-> gp-0 main-thread) (new 'process 'cpu-thread gp-0 'main 256 *kernel-dram-stack*))
+    (set! (-> gp-0 view) #f)
     )
   )
 
@@ -2803,9 +2820,9 @@
 
 (define *8k-dead-pool* (new 'global 'dead-pool 4 #x2800 "*8k-dead-pool*"))
 (define *4k-dead-pool* (new 'global 'dead-pool 4 4096 "*4k-dead-pool*"))
-(define *target-dead-pool* (new 'global 'dead-pool 1 #x16800 "*target-dead-pool*"))
-(define *camera-dead-pool* (new 'global 'dead-pool 7 4096 "*camera-dead-pool*"))
-(define *camera-master-dead-pool* (new 'global 'dead-pool 1 8192 "*camera-master-dead-pool*"))
+(define *target-dead-pool* (new 'global 'dead-pool 2 4096 "*target-dead-pool*"))
+(define *camera-dead-pool* (new 'global 'dead-pool 14 4096 "*camera-dead-pool*"))
+(define *camera-master-dead-pool* (new 'global 'dead-pool 2 8192 "*camera-master-dead-pool*"))
 (when *debug-segment*
 (define *debug-dead-pool* (new 'debug 'dead-pool-heap "*debug-dead-pool*" 768 #x100000))
 
@@ -2843,6 +2860,8 @@
 (set! (-> *entity-pool* mask) (process-mask freeze pause menu progress process-tree entity))
 
 (change-parent (define *mid-pool* (new 'global 'process-tree "mid-pool")) *active-pool*)
+
+(change-parent (define *locker-pool* (new 'global 'process-tree "locker-pool")) *active-pool*)
 
 (change-parent (define *pusher-pool* (new 'global 'process-tree "pusher-pool")) *active-pool*)
 (set! (-> *pusher-pool* mask) (process-mask freeze pause menu progress process-tree entity))

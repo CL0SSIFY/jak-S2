@@ -14,6 +14,7 @@
 #include "game/switch/boot_log.h"
 #include "game/switch/run_log.h"
 #endif
+#include "common/versions/versions.h"
 
 #include "game/runtime.h"
 #include "game/system/iop_thread.h"
@@ -59,7 +60,8 @@ void sceFsReset() {}
 
 int sceSifLoadModule(const char* name, int arg_size, const char* args) {
   if (!strcmp(name, "cdrom0:\\\\DRIVERS\\\\OVERLORD.IRX;1") ||
-      !strcmp(name, "host0:binee/overlord.irx") || !strcmp(name, "host0:bin/overlord.irx")) {
+      !strcmp(name, "host0:binee/overlord.irx") || !strcmp(name, "host0:bin/overlord.irx") ||
+      !(strcmp(name, "host0:bin/overlord2.irx"))) {
     const char* src = args;
     char* dst = iop->overlord_arg_data;
     int cnt;
@@ -94,8 +96,8 @@ s32 sceSifCallRpc(sceSifClientData* bd,
                   s32 rsize,
                   void* end_func,
                   void* end_para) {
-  ASSERT(!end_func);
-  ASSERT(!end_para);
+  // ASSERT(!end_func);
+  // ASSERT(!end_para);
   ASSERT(mode == 1);  // async
   iop->kernel.sif_rpc(bd->rpcd.id, fno, mode, send, ssize, recv, rsize);
   iop->signal_run_iop();
@@ -108,7 +110,7 @@ s32 sceSifCheckStatRpc(sceSifRpcData* bd) {
 }
 
 s32 sceSifBindRpc(sceSifClientData* bd, u32 request, u32 mode) {
-  ASSERT(mode == 1);  // async
+  // ASSERT(mode == 1);  // async
   bd->rpcd.id = request;
   bd->serve = (sceSifServeData*)1;
   return 0;

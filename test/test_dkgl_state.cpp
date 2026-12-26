@@ -347,9 +347,20 @@ TEST(DkglState, PrimitiveRestartCapUnknownCapsPendingClear) {
   EXPECT_TRUE(is_enabled(gl::PRIMITIVE_RESTART));
   disable(gl::PRIMITIVE_RESTART);
   EXPECT_FALSE(is_enabled(gl::PRIMITIVE_RESTART));
-  // SCISSOR_TEST (and any other cap): counted, answered false, never crashes
+  // any other cap: counted, answered false, never crashes
   const u64 before = unknown_cap_count();
+  enable(0xBAD0u);
+  disable(0xBAD0u);
+  EXPECT_FALSE(is_enabled(0xBAD0u));
+  EXPECT_EQ(unknown_cap_count(), before + 3);
+  // Jak X split screen: the scissor is real state
   enable(gl::SCISSOR_TEST);
+  scissor(1, 2, 3, 4);
+  EXPECT_TRUE(is_enabled(gl::SCISSOR_TEST));
+  int box[4] = {};
+  get_integerv(gl::SCISSOR_BOX, box);
+  EXPECT_EQ(box[0], 1);
+  EXPECT_EQ(box[3], 4);
   disable(gl::SCISSOR_TEST);
   EXPECT_FALSE(is_enabled(gl::SCISSOR_TEST));
   EXPECT_EQ(unknown_cap_count(), before + 3);
@@ -453,6 +464,46 @@ TEST(DkglState, UniformShadowCombinedLayout) {
   EXPECT_EQ(vert_bucket, 7);               // and nothing changed
   // unknown uniform -> -1
   EXPECT_EQ(get_uniform_location(p, "nosuch_uniform"), -1);
+}
+
+TEST(DkglState, UniformVec4Array) {
+  // sprite3_3d (Jak X): vec4 hud_hvdf_user[75], 1200 bytes at vert offset 160
+  set_emitter(nullptr);
+  const u32 p = build_hinted_program("sprite3_3d");
+  ASSERT_NE(program_table(p), nullptr);
+  use_program(p);
+  const int loc = get_uniform_location(p, "hud_hvdf_user");
+  ASSERT_GE(loc, 0);
+  std::vector<float> v(80 * 4);
+  for (size_t i = 0; i < v.size(); i++) {
+    v[i] = (float)i + 1.f;
+  }
+  const u8* s = program_uniform_shadow(p);
+  std::vector<u8> after(s + 160 + 1200, s + 160 + 1200 + 80);
+  uniform4fv(loc, 80, v.data());  // 5 too many: must stop at the end of the array
+  EXPECT_EQ(memcmp(s + 160, v.data(), 1200), 0);
+  EXPECT_EQ(memcmp(s + 160 + 1200, after.data(), after.size()), 0);
+}
+
+TEST(DkglState, PoolTextureAsRenderTarget) {
+  // Jak X car paint: a level texture id (not a dkgl one) respecified as a render target
+  set_emitter(nullptr);
+  const u32 pool_id = 1234;
+  active_texture(0x84C0u);
+  bind_texture(pool_id);
+  EXPECT_TRUE(tex_image_2d(0, 0x8058u, 256, 128, 0x1908u, 0x1401u, nullptr));
+  int w = 0, h = 0;
+  get_tex_level_parameteriv(0, gl::TEXTURE_WIDTH, &w);
+  get_tex_level_parameteriv(0, gl::TEXTURE_HEIGHT, &h);
+  EXPECT_EQ(w, 256);
+  EXPECT_EQ(h, 128);
+  // a later bind of the same id sees the replacement
+  bind_texture(0);
+  bind_texture(pool_id);
+  w = 0;
+  get_tex_level_parameteriv(0, gl::TEXTURE_WIDTH, &w);
+  EXPECT_EQ(w, 256);
+  bind_texture(0);
 }
 
 TEST(DkglState, RenderTargetLazyMaterialize) {
@@ -643,6 +694,26 @@ TEST(DkglState, ScriptedEyeRendererTwoEyes) {
   EXPECT_EQ(mock.offscreen_ids[0], dk0);
   EXPECT_EQ(mock.offscreen_ids[1], dk1);
   set_emitter(nullptr);
+}
+
+// FIX 178 (AI-assisted, J18): Merc2 binds its first texture before selecting a unit, so a bucket
+// must start on unit 0 even when the previous one ended elsewhere (Tie3 setup without a draw).
+TEST(DkglState, BucketStartsOnTextureUnitZero) {
+  frame_begin();
+  begin_bucket();
+  active_texture(gl::TEXTURE0);
+  bind_texture(700u);  // what an earlier bucket left on unit 0
+  active_texture(gl::TEXTURE0 + 10);
+  bind_texture(710u);  // the time-of-day palette
+  begin_bucket();
+  bind_texture(720u);  // Merc2: first glBindTexture of the bucket
+  EXPECT_EQ(active_unit(), 0u);
+  EXPECT_EQ(bound_texture(0), 720u);
+  EXPECT_EQ(bound_texture(10), 710u);
+  bind_texture(0);
+  active_texture(gl::TEXTURE0 + 10);
+  bind_texture(0);
+  active_texture(gl::TEXTURE0);
 }
 
 // ---- T106: draw flush emission ---------------------------------------------------
@@ -1023,6 +1094,48 @@ TEST(DkglState, ShadowStencilColorMaskAndBucketRestore) {
   restore_bucket_end_state();
   EXPECT_EQ(mock.color_masks.back(), 0xFu);
   EXPECT_FALSE(mock.depth_states.back().stencilTestEnable);
+  set_emitter(nullptr);
+}
+
+// FIX 179 (AI-assisted, J18): GL ignores the blend equation while GL_BLEND is off. An effect that
+// ended on REVERSE_SUBTRACT turned the next opaque draw into 0 - src = black (jak3 enemy cars).
+TEST(DkglState, DisabledBlendIgnoresLeftoverEquation) {
+  MockEmitter mock;
+  set_emitter(&mock);
+  frame_begin();
+  begin_bucket();
+  u32 vao = 0, vbo = 0;
+  gen_vertex_arrays(1, &vao);
+  bind_vertex_array(vao);
+  gen_buffers(1, &vbo);
+  bind_buffer(gl::ARRAY_BUFFER, vbo);
+  const float v[12] = {0.f};
+  ASSERT_TRUE(buffer_data(gl::ARRAY_BUFFER, sizeof(v), v, 0));
+  enable_vertex_attrib_array(0);
+  vertex_attrib_pointer(0, 3, gl::FLOAT, false, 12, (void*)0);
+  use_program(build_hinted_program("shadow"));
+
+  enable(gl::BLEND);
+  blend_func_separate(gl::SRC_ALPHA, gl::ONE, gl::ONE, gl::ZERO);
+  blend_equation(gl::FUNC_REVERSE_SUBTRACT);
+  draw_arrays(gl::TRIANGLES, 0, 3);
+  ASSERT_FALSE(mock.blend_states.empty());
+  EXPECT_EQ(mock.blend_states.back().colorBlendOp, DkBlendOp_RevSub);  // real use is kept
+
+  begin_bucket();  // GL state survives the bucket boundary
+  disable(gl::BLEND);
+  draw_arrays(gl::TRIANGLES, 0, 3);
+  const DkBlendState& off = mock.blend_states.back();
+  EXPECT_EQ(off.colorBlendOp, DkBlendOp_Add);
+  EXPECT_EQ(off.alphaBlendOp, DkBlendOp_Add);
+  EXPECT_EQ(off.srcColorBlendFactor, DkBlendFactor_One);
+  EXPECT_EQ(off.dstColorBlendFactor, DkBlendFactor_Zero);
+
+  enable(gl::BLEND);  // the equation itself is still remembered, as in GL
+  draw_arrays(gl::TRIANGLES, 0, 3);
+  EXPECT_EQ(mock.blend_states.back().colorBlendOp, DkBlendOp_RevSub);
+  blend_equation(gl::FUNC_ADD);
+  disable(gl::BLEND);
   set_emitter(nullptr);
 }
 

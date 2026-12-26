@@ -5,6 +5,8 @@
 
 #include "FileUtil.h"
 
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <cstdio> /* defines FILENAME_MAX */
 #include <cstdlib>
@@ -300,6 +302,8 @@ fs::path get_iso_dir_for_game(GameVersion game_version) {
     expected_subdir = "jak2";
   } else if (game_version == GameVersion::Jak3) {
     expected_subdir = "jak3";
+  } else if (game_version == GameVersion::JakX) {
+    expected_subdir = "jakx";
   }
   const auto temp_dir = get_jak_project_dir() / "iso_data" / expected_subdir;
   if (fs::exists(temp_dir)) {
@@ -478,6 +482,50 @@ std::vector<uint8_t> read_binary_file(const fs::path& path) {
   }
   fclose(fp);
 
+  return data;
+}
+
+/*!
+ * FIX 199 (AI-assisted): read a big file 512 KB at a time and give the SD card lock back in between.
+ * read_binary_file keeps the lock for the whole file (up to 0.25 s for a level), which would make
+ * sound streaming wait.
+ */
+std::vector<uint8_t> read_binary_file_sliced(const fs::path& path) {
+  constexpr size_t kSlice = 512 * 1024;
+  FILE* fp = nullptr;
+  std::vector<uint8_t> data;
+  {
+    SWITCH_FS_LOCK();
+    fp = file_util::open_file(path, "rb");
+    if (!fp) {
+      throw std::runtime_error("File " + path.string() +
+                               " cannot be opened: " + std::string(strerror(errno)));
+    }
+    fseek(fp, 0, SEEK_END);
+    data.resize(std::max<long>(0, ftell(fp)));
+    rewind(fp);
+  }
+  size_t done = 0;
+  bool ok = true;
+  while (ok && done < data.size()) {
+    {
+      SWITCH_FS_LOCK();
+      const size_t n = std::min<size_t>(kSlice, data.size() - done);
+      ok = fread(data.data() + done, 1, n, fp) == n;
+      done += n;
+    }
+#ifdef __SWITCH__
+    // the lock is not fair: without a pause this thread would take it again at once
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+#endif
+  }
+  {
+    SWITCH_FS_LOCK();
+    fclose(fp);
+  }
+  if (!ok) {
+    throw std::runtime_error("File " + path.string() + " cannot be read");
+  }
   return data;
 }
 

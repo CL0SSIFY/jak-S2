@@ -3500,3 +3500,625 @@ Rollback: revert the three commented slot edits in level-info.gc, re-run
 (incremental, ~13 s) and redeploy GAME.CGO; the previous md5 was `c805a0ad041696372cffbaf5d70a0687`
 (only the lfaccar fix, also rebuildable). NRO is unaffected either way.
 
+
+## FIX 170 — public jak3 package fell back to GL (2026-12-02, AI-assisted)
+
+**Report (Discord, Cupitar):** jak3 "textures don't load, need to restart", black building
+silhouettes in Haven port, fps drops in both cities. **Log:** 3 sessions, zero `[dk]`/`[dkgl]`
+lines (our own jak3 run: 3619) and zero `[pool] unload` — not the eviction family.
+**Root cause:** `jak3.zip` (2026-11-30) did not contain `gk_dk3d.txt`/`gk_dkload.txt`/
+`gk_dktfrag.txt`, so `dk_pass_on` kept jak3 off deko3d. **Fix:** `dk_pass_on` treats those
+three as always present for jak3 (other jak3 opt-ins unchanged). NRO md5 `f5ddc7ef`,
+check-switch jak3 PASS. Public package must be re-zipped with the new gk.nro.
+Note: our SD also has `gk_dkgl_copyback.txt` for jak3; the public package does not.
+
+## FIX 171 — jak3 particle near-fade 1.0 -> 0.6 (2026-12-02, AI-assisted)
+
+b570 (jak3 PARTICLES) was 1.2-3.7 ms GPU with the #17 near-fade at 1.0 (fade starts at 35%
+of the screen, gone at 100%). Default now 0.6 (fade from ~21%, gone at 60%), cutting the
+big near-camera dust/smoke quads. `gk_dk_spritefade.txt` (one number 0.1-1.0) overrides it
+for HW A/B; `gk_dk_nospritefade.txt` still turns it off. Log: `[dk] jak3 sprite near fade ON
+(end 0.60)`. NRO md5 `c43fcf01` (includes FIX 170), check-switch jak3 PASS. HW check: Wasteland
+dust storm + explosions -- compare `gpu top` b570 and whether close smoke looks too thin.
+
+## Language rule reaffirmed — SD card is EN+IT, everything else gets the other languages (2026-12-02, user decision)
+
+The user restated the two-build language rule. Canonical text updated in `AI_ROLES.md`
+("Language rule"), plus build-script comments in `scripts/package-switch.sh` and
+`scripts/switch/sd-sync.sh`.
+
+- **Builds for the user's own SD card** (`/Volumes/SWITCH SD`, `sd-sync.sh`): **English +
+  Italian ONLY.** The committed `goal_src` stays EN+IT — that is the SD-build state.
+- **Everything else** (public package via `scripts/package-switch.sh`, the Desktop mirror,
+  any zip for other players): **the other languages** — the 2026-12-02 public set
+  EN/ES/IT/PT-BR from `docs/switch/pkg-languages-en-es-it-ptbr.patch` (`all-languages-package.patch`
+  stays as the "every ISO text language" maximal variant).
+- **Current tree state:** the 4-language set is applied as uncommitted `.gc` edits (the public
+  build state). Before any SD-card build: `git checkout HEAD -- goal_src` (back to EN+IT),
+  recompile, deploy. The widened menus are never committed and never reach the user's card.
+
+## 2026-12-02 — jak3 card pruned to EN+IT only (user request; card-only) (AI-assisted)
+
+jak1/jak2 were pruned 2026-11-16; jak3's card data never was — it still carried all
+7 voice banks + all 25 text/subtitle languages. Pruned to match the EN+IT rule:
+
+- **Deleted 55 files, 2521 MB freed** (card free 63 -> 66 Gi): `VAGWAD.{COM,FRE,GER,INT,SPA}`
+  (`VAGWAD.INT` alone 1.0 GB), `{1..24}COMMON.TXT` + `{1..24}SUBTI3.TXT` except 4/11,
+  `SCREEN1.{FRE,GER,JAP,KOR,POR,SPA}`.
+- **Kept:** `VAGWAD.{ENG,ITA}` (md5 `eddd0f62…` / `5264ea7b…`, verified identical to host
+  `out/jak3/iso`), `{0,4,11}COMMON.TXT` + `{0,4,11}SUBTI3.TXT` — 0 = english, 4 = italian,
+  **11 = uk-english, kept for the SCEE first-boot remap** (`pckernel-impl.gc:64`; the jak1
+  equivalent is 6, jak2's is 7), `SCREEN1.{USA,DEM}` (hard-referenced by the boot command,
+  `game/kernel/jak3/kmachine.cpp:223-225`) + `SCREEN1.{EUR,ITA,DEE,DEJ}` (jak2's proven
+  keep-set). Everything else untouched — card `GAME.CGO` stays
+  `03e32cbca7e092225fc4bd4c49c755c3` (the deployed war-factory EN+IT build).
+- **Safety:** all 55 deleted files were verified present on the host `out/jak3/iso`
+  (name + size, 0 mismatches) before any `rm`; card `sync`ed; no orphaned `._*` files left.
+  Missing-language fallbacks are graceful (text loader returns 0, VO `find_in` null) and the
+  deployed menus only offer EN/IT anyway. Card settings are `text/subtitle/game-language 4`
+  (Italian) — inside the keep-set.
+- **NOT pruned: the host `out/jak3/`** — it stays full (7 voice banks + 25 text languages)
+  because the public package builds from it. NOTE: host `out/jak3/iso/GAME.CGO` is currently
+  `7e0e58c6…` (the 4-language public build state), NOT the card's `03e32cbc` — never
+  blind-copy `out/` to the card; revert `goal_src` first per the Language rule above.
+
+## 2026-12-02 — black-mercs HW evidence (user eyeball, card NRO `c43fcf01`): fog fix CONFIRMED, Bug A alive, near-only + intermittent
+
+**User report (today, on the current build):** distant cars/objects **now look OK** (fade
+correctly); objects turn **black when you get CLOSE**; and **some car instances look good
+even when nearby**.
+
+What this settles and reopens:
+- **J18 Bug B (fog) — CLOSED on HW evidence.** The FIX-156-era fog-capture walk
+  (`s_srs->fog_color` filled for jak2/jak3) is confirmed by the user's eyes: distant
+  objects no longer fog to black. First visual confirmation since deploy.
+- **FIX 159 (descriptor `Descriptors|L2Cache` invalidate barriers) — INSUFFICIENT.**
+  Cars are still black up close on `c43fcf01`, which carries it. Bug A is alive.
+- **The "black at ALL distances" premise is dead** — it was the basis for killing the
+  mip theory on Nov 23 ("the m1 build had only ONE level, so near-black/far-coloured
+  cannot be a mip-LOD effect"). With the fog now correct, the user sees far = fine,
+  near = black. That is the classic **"mip 0 black in the GPU image, small mips fine"**
+  signature: near samples lod0, distance samples the little mips.
+- **Per-instance intermittency** (some cars fine even nearby) → the fault varies with
+  *which texture/slot each instance binds*, not a global uniform/shader constant
+  (`gk_dkgl_mercnotex.txt` already proved lighting/tint is fine — cars grey untextured).
+- **Key gap in the evidence chain:** `[mercrgb]` verified the CPU-side decode (level-0
+  mean/border healthy), never the GPU image content. `[mercbind]` proved the bind records
+  are correct, never what the sampler actually returns. Nobody has read the VRAM image back.
+
+**Resume plan (per the parked J18 path, updated by this evidence):**
+1. `[mercmip]` readback probe: at first bind of each unique merc dk tex id (capped per
+   session), `dkCmdBufCopyImageToBuffer` mip0 + mip1 to a CPU-visible buffer (the FIX 115
+   framebuffer-readback pattern in `dkgl_frame.cpp`), fence-wait, log mean RGB per mip.
+   mip0 black + mip1 fine = upload/`upload_bcn_mipped` lod0 bug; both fine = sampling
+   side again (descriptor slot/UV), and the slot number goes in the same line.
+2. `[mercbind]` gains the descriptor `slot=` so good/bad instances can be correlated with
+   LIFO slot recycling (the FIX 159 suspect family).
+3. `[mercuv]` (only if 1+2 are clean): UV/stq bounds of the lod0 draws.
+
+## 2026-12-02 — FIX 172: black mercs root-caused — the RGBA8 mip chain never got the 32-tall clamp (AI-assisted)
+
+The static dig (after the user's HW evidence above) found the mechanism in the code — no
+probe needed:
+
+- `upload_bcn_mipped` has carried the J18/FIX 161 chain clamp since 2026-11-23, with a
+  comment that describes today's user report *verbatim*: "deko3d mis-handles BCn levels
+  exactly 32 px tall and >= 32 px wide: writing such a MIP level corrupts level 0, so
+  **64x64 / 128x64 car textures sampled black up close and fine far away**".
+- FIX 162's h64 decode moved the 64-tall car textures (intcept-*, des-transport-*) to
+  `upload_rgba8_mipped`, whose loader comment says it "regenerates the far LODs the clamp
+  removed" — and that regeneration **re-adds a 32-tall SUB-level** (128x64 -> 64x32,
+  64x64 -> 32x32). The RGBA8 path never got the clamp.
+- This explains every datapoint in the chain: near-only black (level 0 corrupted by the
+  level-1 write), far fine (small levels untouched), some instances good (their textures
+  stayed BCn = clamped), FIX 162's "full-chain RGBA8 still black" verdict (the regenerated
+  chain re-added the poison level), the lorez 32-tall-decoded textures rendering fine
+  (their chains have no 32-tall sub-level), and `[mercrgb]`'s healthy CPU-side decode
+  (the corruption happens GPU-side during the level upload, which no CPU-side probe can
+  see — that is why the data side kept looking "exonerated").
+
+**Fix (FIX 172, `dk_texture_gpu.cpp` `upload_rgba8_mipped`):** the same clamp as the BCn
+path — stop the chain before any sub-level exactly 32 px tall and >= 32 px wide. 64-tall
+h64-decoded textures become single-level RGBA8 (the same far-LOD tradeoff FIX 161 already
+accepted for BCn). A/B flag shared with the BCn clamp: `gk_dk_nobcn32clamp.txt` disables
+both. One-shot log (12 lines max):
+`[texmip] FIX172 rgba8 WxH chain clamped N -> M levels (32-tall sub-level cut)`.
+dk-lint PASS; `LoaderStages.cpp` h64 comment updated to say the regenerated chain is
+clamped too. No GOAL change (NRO-only, no GAME.CGO rebuild).
+
+**HW reading order (one boot, jak3 first):**
+1. `[texmip] FIX172` lines near the level loads — expect the 64x64 / 128x64 car sizes.
+2. Wasteland: walk UP TO an interceptor — textured = **Bug A closed** (the fog half is
+   already confirmed this run). Still black up close = the clamp is not the mechanism;
+   next step is the GPU readback probe (the parked plan's step 1 — note level images are
+   created with `flags=0`, so the readback may need `DkImageFlags_Usage2DEngine` on the
+   copy path; verify against `dk_image.cpp` before building it).
+3. jak2 Dead Town: breakable walls + the falling bridge — same verdict.
+
+**Deployed 2026-12-02 (card, AI-assisted):** jak3 `gk.nro` =
+`7b3d65b58c273ddd224a3e607de736b6` (old `c43fcf01` rotated to
+`gk.nro.bakc43fcf01-prefix172`), jak2 `jak2.nro` =
+`66f3ecdad298106d9b4371c33520a07f`. md5 verified card == build tree; the
+`FIX172 rgba8` marker string is present in both NROs; `sync` + a fresh re-read after
+the card's transient unmounts (it dropped 3x today). NOTE for future deploys: **jak3's
+NRO on this card is named `gk.nro`, not `jak3.nro`** — older notes that say `jak3.nro`
+are stale. The pre-172 jak2 build (`2ee9c978`) was lost from the card in a mount drop
+(superseded, and the FIX-172 tree state minus this edit rebuilds it); the real rollback
+is the A/B flag `gk_dk_nobcn32clamp.txt`, not an old NRO.
+
+## 2026-12-02 — FIX 173: black mercs round 3 — 1-mip filter fix + the [mercmip] GPU readback probe (AI-assisted)
+
+**User HW verdict on the FIX 172 build (card `7b3d65b5` / `66f3ecda`, boots 00:05/00:06,
+logs in `hw-logs/fix172-run-1202/`):**
+- **FIX 172 CONFIRMED firing**: `[texmip] FIX172 rgba8 64x64 chain clamped 7 -> 1` (x12) +
+  `128x128 clamped 8 -> 2`; `[mercbind]` now shows the whole car class as `m1 f0`
+  (single-level RGBA8). Fog fix confirmed again (`[mercfog] rgb=137,93,54` = warm haze).
+  Zero dead binds, zero fatals.
+- **Still black up close, but "for a sec the cars showed" (jak3)**, and jak2's bridge is
+  visible from some views / the wall from far → the texture content is right at least
+  part of the time; whatever remains flips per draw/angle = **state, not data**.
+- Log correlation: t=49.1-49.6 s mercs draw with healthy lights (`w2=0`, `c2=0.72`);
+  at t=50.167 s **every** merc flips to `w2=2147483648 (0x80000000)` + `c2=0.00` for the
+  rest of the session (w1 gates the fade, so w2 is inert — but the light-state flip
+  lands exactly in the visible-good → visible-black window; keep an eye on `c2`).
+
+**FIX 173 (two pieces, one build):**
+1. **1-mip filter fix (`Merc2.cpp` `do_draws`):** since FIX 172 the h64-decoded merc
+   textures are single-level; sampling a 1-level image with a mip filter is GL's
+   "texture incomplete" case (samples black) and undefined on deko3d. Any bound texture
+   with `mips <= 1` now forces level-0 filtering for that draw (multi-mip textures keep
+   their mips; the eye path already did this).
+2. **[mercmip] GPU image readback (`dkgl_frame.cpp` + `Merc2.cpp` + `dk_texture_gpu.h`):**
+   the one measurement the J18 hunt never had — the actual VRAM content at draw time.
+   Merc2's bind probe notes the latest merc-bound dk id (`merc_readback_note`); the frame
+   fence (jak2+jak3) copies that image's level 0 into a pool buffer via
+   `dkCmdBufCopyImageToBuffer` + fence (the eye/map probe pattern); two presents later it
+   logs `[mercmip] #N id= WxH m f: dark X/Y | avg rgb | VRAM BLACK / mostly black /
+   content`. 16 rounds ~15 s apart, RGBA8 only (BCn skipped with a one-shot note).
+   `dk_texture_gpu.h` (plain host-safe header) carries the declare-plain / define-switch
+   `namespace dkgl { merc_readback_note }` split.
+
+**Verdict table for the next run (one boot, jak3 first):**
+- cars textured AND `[mercmip]` = "content" → both halves closed (the 1-mip filter was it).
+- cars still black + `[mercmip]` = "content" → pure draw/sampler state: next suspects are
+  the Row I UBO-slice generation bug (`dkgl_draw.cpp` step 10, the recorded latent) and
+  the 50 s light-state flip (`c2=0`).
+- `[mercmip]` = "VRAM BLACK" → the upload itself still corrupts on HW despite the clamp;
+  next is a readback straight after upload + the `DkImageFlags_Usage2DEngine` question
+  for copy support on level images (flags=0).
+
+**Deployed 2026-12-02 (card, AI-assisted):** jak3 `gk.nro` = `07eee23c4f8f6aa3bdcc9126bf239815`
+(old `7b3d65b5` rotated to `gk.nro.bak7b3d65b5-prefix172`), jak2 `jak2.nro` =
+`ea832a68b7006ff77d9e3a8fdb8c562e` (old `66f3ecda` rotated to
+`jak2.nro.bak66f3ecda-prefix172`). md5 verified card == build tree, `[mercmip]` strings
+present in both NROs, sync + fresh re-read. Builds had one fix round: the first
+`dk_texture_gpu.h` declaration landed inside `namespace dktexgpu` (nested dkgl) and broke
+the Merc2.cpp build — moved to global scope after the dktexgpu close; both games then
+PASS clean. HW reading order: one jak3 boot near an interceptor (cars textured?) + the
+`[mercmip]` lines; then jak2 Dead Town.
+
+**FIX 173 HW verdict (user run, logs `hw-logs/fix173-run-1203/`):**
+- **`[mercmip]` = "content" on every probe, both games** (jak3 id=1928 64x64 m1 f0 avg
+  74,77,80; id=3055 avg 96,97,96; id=447 4x64 m7 avg 18,231,18; jak2 id=2192 64x64 m1
+  avg 108,104,102; zero FATALs) → **the VRAM images are definitively correct. The data
+  side is CLOSED.** The GPU samples black out of healthy images = draw-state bug.
+- Cars still black in jak3 → **FIX 173's filter half was ineffective by construction**:
+  `use_mipmaps_for_filtering` is re-initialized at the top of EVERY draw in `do_draws`,
+  so the bind-block check only fixed the FIRST draw of each texture; a car model issues
+  many draws per texture.
+- jak2: user reports the Dead Town barriers now INVISIBLE (were black). No
+  `gk_dkgl_mercmips.txt` on the card → jak2 mercs were already level-0-filtered → FIX
+  173's filter change was a jak2 NO-OP; the vanishing is the same state bug on a
+  different draw pattern (alpha/blend state is the suspect for "invisible" vs "black").
+- Side finding: `++s_ubo_gen` runs once per capture (`dkgl_frame.cpp:3083`) → the Row I
+  UBO-slice reuse IS generation-keyed already; the J18 "latent bug" note is STALE — not
+  our bug. Don't chase it.
+
+**FIX 173b (this build):**
+1. **Per-draw 1-mip rule:** the bind block now records the bound texture's mip count in
+   `cur_tex_mips` (eye/anim branches reset it to 2); after the bind block, EVERY draw
+   re-applies `use_mipmaps_for_filtering = false` when `cur_tex_mips <= 1`.
+2. **`[merctex]`** (dkgl `bind_tex`): for the `[mercmip]`-noted merc id, logs image slot +
+   sampler combo + binding of its first 24 binds — the sampler is the one piece of draw
+   state no probe has validated yet. If cars are STILL black with 173b, compare a black
+   draw's combo against a known-good multi-mip texture's combo.
+
+**Deployed (card, AI-assisted):** jak3 `gk.nro` = `5641e2227dc2a8dd0cfe4c5f3c95b593`
+(old `07eee23c` → `gk.nro.bak07eee23c-prefix173b`), jak2 `jak2.nro` =
+`8cbdb0e775eae85cecadc9c120f9b14e` (old `ea832a68` → `jak2.nro.bakea832a68-prefix173b`).
+md5 verified card == build tree, `[merctex]` markers present, sync + fresh re-read.
+dk-lint PASS, both check-switch PASS clean (incremental).
+
+## 2026-12-05 — FIX 172/173/173b REVERTED (user decision, AI-assisted)
+
+The black-car attempts did not fix the cars on HW, so their code was removed:
+`dk_texture_gpu.cpp/.h` (RGBA8 32-tall clamp, `merc_readback_note`), `Merc2.cpp` (1-mip
+filter rule + readback note), `dkgl_frame.cpp` (`[mercmip]`/`[merctex]` probes),
+`LoaderStages.cpp` (comment). **Kept:** FIX 170 (jak3 base deko3d always on) and FIX 171
+(sprite near fade 0.6 = less desert dust/smoke). jak3 NRO back to `c43fcf01` (identical to
+the pre-172 build), jak2 `a8a56415`; dk-lint PASS, check-switch jak2/jak3 PASS.
+Evidence worth keeping: `[mercmip]` proved the VRAM images are correct — black cars are a
+draw/sampler-state bug, not texture data.
+
+## 2026-12-22 — FIX 174: hint-text stall, eye log flood, deko3d tile-size bug (AI-assisted, NOT yet HW-tested)
+
+- **Text FPS drop (jak2/jak3/jakx `kprint.cpp`):** `format` did not know the font tags `~[` and
+  `~]`, so every hint frame called `MsgErr` = fprintf + fflush under `SWITCH_FS_LOCK()`. Matches the
+  log: `text-lookup+format` 10-28.9 ms with 22 ms off-core. Both codes are now passed through.
+  Test: `test/test_kernel_format_tags.cpp`. No text cache (that attempt made text invisible).
+- **Eye log (`EyeRenderer.cpp`):** `lookup eye failed ... (2)` was 25,589 of 31,496 stdout lines in
+  `fix172-run-1202/jak3_stdout.txt`, from the render thread. Now logged once per hash.
+- **deko3d patch 3 (`third-party/deko3d/source/dk_image.cpp`):** real cause of the "BCn 32 px tall"
+  bug. Level 0 of 6-8 rows used a 2-gob tile in a 1-gob allocation, so it overlapped mip 1 or the
+  next image. Offline layout model: 123 bad sizes before, 0 after. The loader workarounds stay for now.
+- **J18 black mercs: STILL OPEN.** Patch 3 fixes real corruption but does not explain a fully black
+  64-tall texture. CORRECTION to the 2026-12-05 note: "VRAM images are correct" is unproven.
+  `[mercmip]` only ever read ids 1928, 3055, 447, 466, 564, 408, 2192, none of them a black car or
+  wall texture. Next: a readback filtered by name (`intcept-*`, `des-transport-*`, `ruins-*`).
+- **jak1 side bars (DKGL_TODO row 20):** no new code. The forced 16:9 (`update-from-os`, c70467a6c)
+  is in both `out/jak1` and the Desktop release GAME.CGO (object bytes compared).
+- Gate: check-switch jak1/2/3 PASS, dk-lint PASS. NROs: jak1 `61eaf921`, jak2 `d4f2f2da`,
+  jak3 `82659455`. Not committed, release folders untouched.
+- **Deployed 2026-12-22 (user request, md5 verified on card):** all three NROs above. Rollbacks on
+  the card: `jak1.nro.bakcf0ec434-pre174`, `jak2.nro.bak8cbdb0e7-pre174` and
+  `gk.nro.bak5641e222-pre174` (jak2/jak3 were still the FIX 173b builds). Old jak2/jak3 logs saved in
+  `hw-logs/20261222-1323-pre174`. The card's jak1 GAME.CGO already has the forced 16:9 code and
+  pc-settings is 16:9 / letterbox off, so bars seen on THIS card would have another cause.
+
+## 2026-12-22 — FIX 175: jak3 keeps 32/64 px tall BCn compressed (AI-assisted, deployed to the card 2026-12-22, NOT HW-tested)
+
+- **User rule: NEVER eject the SD card.** `scripts/switch/sd-sync.sh` ejects at the end: do not run it as is.
+- jak3 only: `LoaderStages.cpp` no longer decodes 32/64 px tall BCn to RGBA8, and `upload_bcn_mipped`
+  keeps the 32 px mip level. Safe only with deko3d patch 3 (FIX 174). Offline model over every jak3
+  BCn size: 0 mip levels out of bounds. All fr3 summed: 203 MB decoded -> 59 MB compressed.
+  Kill switch: `sdmc:/switch/jak3/gk_dk_bcndecode.txt`. Log: `[dk] loader: FIX175 ...`.
+  Watch for: black/white blocks on small textures (the old 32 px bug).
+- NRO jak3 `d1cf96cc6025840e40c3ac723efc663c`. Gate: check-switch jak3 PASS, dk-lint PASS.
+- Half-res sky on jak3 was ALREADY on (FIX 148; log: 2625 frames, fail 0). b5 ~1.5 ms is with it.
+- 4th CPU core: process mask is 0x7 (cores 0-2) in every jak3 log. khdays gets core 3 from its own NSP
+  (`highest_cpu_id: 3` in khdays.npdm.json). Jak would need an NSP whose NPDM grants core 3, plus code
+  that moves loader/IOP/audio there only when mask bit 3 is set. Helps CPU/loader dips, not GPU ones.
+
+## 2026-12-22 (later) - first HW run of FIX 174/175 + jak1 FIX 176 (AI-assisted)
+
+- **Logs/screenshots:** `hw-logs/fix175-run/` (`shots/`).
+- **FIX 176 (jak1 intro side bars), built, NOT deployed or HW-tested:** the bars are the sky, not a
+  letterbox. `group-2d-intro-mist` part 2667 (black panel) was 15 m wide = exactly 4:3; now 22 m
+  (`goal_src/jak1/levels/misty/sidekick-human.gc`). Only `MIS.DGO` changes:
+  `4525bc6e` -> `068bbcaa`.
+- **J18 still open. FIX 175 did not help:** `interceptor` is black while driving, with BC3 `m5 f3`
+  textures. Decode, mip clamp and compressed upload all give the same result.
+- **J18, jak2 (new evidence):** ruins walls/bridge are NOT black, they show a foreign dark texture with
+  yellow dots. It looks per-texture, not per-model: in one wall the brick (`ruins-base-wall`) looks
+  right and the `ruins-stone-03` area is wrong; on the bridge the `ruins-tower-walk` area is wrong
+  (matched by eye, not proven).
+- **jak3 no audio (user report):** cause unknown. The log shows the device open and sounds mixed at
+  the same volumes as the Dec 5 run; it cannot show what reached the speakers.
+- **jak3 missing music: ROOT CAUSE FOUND (data, not code).** The 2026-12-02 language prune deleted
+  `VAGWAD.INT` from the card. INT is NOT a language: `EEVagAndVagWad` (`game/overlord/jak3/iso_api.cpp`)
+  needs BOTH `VAGWAD.<lang>` and `VAGWAD.INT`, else no stream (music/voice) starts. Restored on the
+  card 2026-12-22 from `out/jak3/iso`. **Never prune VAGWAD.INT.** FIX 174/175 are not the cause.
+
+## 2026-12-22 (evening) - FIX 177: jak3 particles in a 540p layer (AI-assisted), NOT deployed, NOT HW-tested
+- **Why:** bucket 570 (native SpriteDk pass) costs 2.4-2.8 ms/frame in the desert. Fill-bound: many
+  blended layers per pixel. Fewer pixels = less blending.
+- **How:** `dk_sprite_record.cpp` draws the heaviest contiguous run of particles into a transparent
+  960x540 layer (rgb = light added, alpha = how much frame shows through) with its own copy of the
+  frame depth, then blends it over the frame. World and HUD stay full-res. Draws a layer cannot
+  reproduce (HUD, depth write, subtractive / FIX / dst-alpha blends) stay on the old path.
+- **AUTO by default:** the layer has a fixed cost, so it is used only when the CPU coverage estimate
+  (`dksprite::sprite_cover`) says it wins: about 3.6 screens of overdraw at 720p, 1.7 at 1080p
+  (pixel-count model, thresholds not calibrated on HW), held 30 frames.
+- **Flags (sdmc:/switch/jak3/):** `gk_dk_fullsprite.txt` = off. `gk_dk_spriteres.txt` = layer always
+  on; may hold a height 180-1000 (e.g. 360).
+- **Log:** `[dk] jak3 low-res particles AUTO (540p)`, `low-res particle layer 960x540 ... ready`,
+  and every 600 frames `low-res particles: frames=N/600 cover now= max=`. Compare b570.
+- **Limits:** handheld saves at most 44% of the particle pixels (~1 ms) minus the layer cost. Frame
+  alpha is no longer written by particles in the layer. Additive light clamps inside the layer.
+- jak2 not enabled: latest run b313 is 0.1-0.7 ms avg (Dead Town 2026-11-16: ~2 ms, worst 3.98).
+- **Checks:** check-switch jak3 PASS (md5 4a172fbc), jak1 PASS; dk-lint PASS (its dkCmdBufClear warning is a
+  false match on dkCmdBufClearColorFloat); host tests SpriteLowres 3/3, SpriteReplay 4/4.
+- **Pitfall:** never run two check-switch.sh at once: draco's configure step rewrites
+  third-party/draco/src/draco/draco_features.h in the source tree and both builds break.
+- **Update (same evening):** user asked for 360p in handheld, 540p docked. `lowres_height(fb_h)`: >720 -> 540,
+  else 360; `gk_dk_spriteres.txt` still forces one height. AUTO now starts at ~1.7 screens of overdraw in both.
+  Handheld saves up to 75% of the particle pixels. check-switch jak3 PASS, dk-lint PASS, host 89/89.
+- **DEPLOYED to SD (md5 verified, not ejected), NOT HW-tested:** jak3 gk.nro `c65bacee` (backup
+  `gk.nro.bakd1cf96cc-pre177`), jak1 MIS.DGO `068bbcaa` = FIX 176 (backup `MIS.DGO.bak4525bc6e-pre176`).
+
+## 2026-12-22 (night) - FIX 178: Dead Town walls root cause, jak1 smash + intro (AI-assisted), deployed, NOT HW-tested
+
+- **jak2 Dead Town walls/bridge (J18, jak2 half): root cause found.** `Tie3SetupOnly` runs Tie3's setup
+  without its draw; setup selects texture unit 10 and only the draw selects unit 0 again. The next bucket is
+  MERC_Ln_TFRAG, and Merc2 calls glBindTexture BEFORE `setup_opengl_from_draw_mode` selects unit 0. So the
+  first bind went to unit 10 and draw 0 of the first model sampled a leftover image from unit 0.
+  Evidence: wrong surface = draw 0 in both shots (stone-03 on the wall, tower-walk on the bridge), draws 1-2
+  right; the tile seen is in no jak2 fr3; tie geometry with the same texture is right; `ruins` has
+  WATER_ENVMAP tie (cat 5), the trigger. Not mips/BCn/upload.
+  Fix: `dkgl_state.cpp begin_bucket` resets the active unit, Tie3 setup gives unit 0 back.
+  Test: `DkglState.BucketStartsOnTextureUnitZero` (fails without the fix).
+- **jak3 desert cars: NOT proven fixed.** Desert levels have no TRANS/WATER tie, so that trigger is absent
+  there, and only a bucket's first texture run can be hit. The game itself darkens destroyed cars (lights x0.25, debris
+  black). `[merclog]` now ends with `dark=N/120` (every draw counted): `interceptor-lod0 dark=0` while a car
+  is black = renderer bug; dark>0 = the game's burnt colour.
+- **jak1 scarecrow smash:** sprite pass 2-9 ms avg in the spike windows (normal ~0.3), max frame 35 ms. FIX 177's
+  low-res layer is now on for jak1 too (`setup_lowres_particles`, same flags under switch/jak1).
+- **jak1 new-game intro bars:** FIX 176 widened the misty copy; the intro uses part 2860 in
+  `village1/sequence-a-village1.gc` -> 15 m to 22 m. Only VI1.DGO changes (`a760440e`).
+- `merc_dump` gained `--world` (textures per world draw, tie categories) and `--raw` (texture export).
+- **Builds:** check-switch PASS for all three: jak1 `4a0bbcd2`, jak2 `3017d34c`, jak3 `aa7208e8`
+  (`build-switch-jakN/game/gk.nro`). Host tests 76/76, dk-lint PASS. Deployed to the SD 2026-12-22 with VI1.DGO (backups `*-pre178`), NOT HW-tested.
+- **HW result (user, 2026-12-22):** jak1 and jak2 FIX 178 confirmed fixed. jak3 desert cars still open.
+- **Released:** v.1.1.5-Beta-deko3D from `e4368218c` with the three NROs above. Low-res particles are
+  jak1/jak3 only: in the last jak2 log b313 (particles) is 0.68 ms median, 1.23 ms worst 10 s average.
+
+## 2026-12-22: J18 jak3 black cars, new lead: Shadow2 subtract (NOT proven, no code change)
+- User: enemy cars are black in shadow, coloured out of it. Shots 14:28:15 (colour) / 14:28:18 (black), NRO
+  `aa7208e8`, car not destroyed. `[merclog]` in that window: `interceptor-lod0 amb=0.38,0.44,0.59 dark=0/120`,
+  no NaN or negative lights. The interceptor has no envmap draws.
+- Shadow2 darkens by REVERSE_SUBTRACT. jak3 sends colour 82 vs 128 = -46/255 flat. Median coloured car pixel
+  (47,53,51) minus 46 = (1,7,5); black car median (11,7,0). Bright parts survive (horns, "white blobs").
+- AGAINST: the 2026-11-23 16:25 `gk_dkgl_noshadow2.txt` A/B says "no change" (fog was already fixed then). No log
+  proves the flag was active. Repeat it once: car coloured = Shadow2; still black = drop this lead for good.
+- If confirmed: find why the car is inside a volume (top-plane w=0 in wvehicle-util.gc, depth GEQUAL) before
+  considering a multiply instead of a subtract.
+- Also open: jak3 picture breaks after pressing Start (intro). No cause found; needs a video.
+- Shadow test armed 2026-12-22: `gk_dkgl_noshadow2.txt` is on the jak3 card (NRO `aa7208e8`). Proof it is active: no `[shadow2] color` lines in the new `gk_stdout.txt`. Remove after the test.
+
+## 2026-12-22: FIX 179 (J18 jak3 black enemy cars): deployed to SD 2026-12-22 (backup `gk.nro.bakaa7208e8-pre179`), NOT HW-tested
+- Shadow lead above CLOSED: with `gk_dkgl_noshadow2.txt` the run logged 0 `[shadow2]` lines and cars were still black.
+- Video: the car flips to black and back in ONE frame (~6 s); lights normal, no level load, no fade at either flip.
+  Only the wheel spikes (blended, water bucket) kept their colour; body/wheels are opaque (pris bucket).
+- Bug: `dkgl_draw.cpp` encodes GL_BLEND off as ONE/ZERO but kept the last blend equation. Leftover
+  REVERSE_SUBTRACT (Shadow2, Generic2, DirectRenderer, ZERO_SRC_SRC_DST) = 0 - src = black. GL ignores it when off.
+- Fix: op = Add while blend is off. Test `DkglState.DisabledBlendIgnoresLeftoverEquation` (fails without the fix).
+  88 host tests pass, dk-lint PASS, check-switch jak3 PASS, NRO `d108f5fe`. Which effect leaves the subtract on
+  was not captured. jak1/jak2 share this code but were not rebuilt.
+- jak3 skip-intro/menu glitch (OPEN, no picture yet): checked 2026-12-22. The skip fade (`*screen-filter*`, bucket 580)
+  is captured by SpriteDk (kJak3TexBuckets) and b580 shows GPU time, so "fade not drawn" is not supported. The menu
+  backdrop copy (0x10) reads the last PRESENTED image (`blit_prev_frame_to`), which on Switch already has the blackout
+  drawn in; GL copies render_fb, before the blackout. Real difference, NOT proven to be the glitch. FIX 179 may matter too.
+- **FIX 179: user confirmed fixed on hardware 2026-12-22** (NRO `d108f5fe`). Startup/skip glitch: not separately confirmed.
+- jak3 perf in that run (desert): lows 58.8-59.0 fps, GPU world avg up to 16.39 ms (180/591 frames over 16.7).
+  Top: sh2 (shrub) 4.50 ms GPU + 2.80 ms CPU with 432k tris, hf0 (ground) 4.15-5.19, b570 1.9, b5 1.5. EE only ~7-8 ms.
+
+---
+
+## 2026-12-22 — FIX 180: jak3 shrub thinning by on-screen size (AI-assisted)
+
+**Status: deployed to SD 2026-12-22 (backup `gk.nro.bakd108f5fe-pre180`), NOT HW-tested.** jak3 NRO md5 `2b359f39e63db2dea67dba9a9a36d9ab`
+(also contains FIX 179). 91 host tests, dk-lint and check-switch jak3 PASS.
+
+- Each jak3 shrub chunk stores its strips biggest first (`dk_shrub_thin.h`); far chunks draw a
+  shorter prefix. Limits at 1280 wide: 3 px (user asked to lower it from 4) for grass/pebbles/shrubs, 1.5 px for the rest (trees).
+  Follows camera zoom. jak1/jak2 unchanged. Off switch: `sdmc:/gk_noshrubdistcull.txt`
+  (also turns off the older fog cull).
+- Offline estimate, random views, desert a-e: index count -3..-13% in median views, -31..-55% in
+  the heaviest 10% (deserta, the level of the slow run: -5% / -32%). Frame time NOT measured.
+- Correction: `tris=` in the `[dk] shrub frame` log line sums whole draws BEFORE chunk culling, so
+  the earlier "432k triangles drawn" was too high. Use the new `[dk] shrub thin: X of Y idx/frame`.
+- HW check: drive the desert, look for plants popping; compare `sh2` in `gpu top` (was up to
+  4.50 ms) and shrub CPU (was 2.80 ms).
+
+- **Release v.1.1.6-Beta-deko3D (2026-12-22):** FIX 179 + 180. jak1/jak2 rebuilt for FIX 179 (shared dkgl code),
+  not HW-tested since the rebuild. v.1.1.5 has no extractor archives: its macOS job never got a GitHub runner
+  (capacity), so the attach job was skipped. Not a code failure.
+
+---
+
+## 2026-12-22 — FIX 181 (jak3 car HUD bouncing) + FIX 182 (sounds after Start) (AI-assisted)
+
+**Status: deployed to SD 2026-12-22 (backups in switch/jak3: `gk.nro.bak2b359f39-pre181`, `GAME.CGO.bak03e32cbc-pre181`), NOT HW-tested.** jak3 NRO `407637aa8798c6d5fcc9d4f633c22988`,
+GAME.CGO `a1bfeefe2b0ec1b33d6962f6ada0a7e3` (EN+IT, the only iso file that changed). 94 host tests, dk-lint,
+check-switch jak3 PASS. Both files are needed.
+
+- **FIX 181, `goal_src/jak3/engine/load/loader.gc` handle-command:** user video, "catch 3 lizards" mission: the health
+  bar and turbo lights slid in and out every ~0.65 s. The mission polls a `query` prompt (text 05e8), which hides
+  hud-lower-left-1 (turbo) AND -2 (health) and needs both free at once. Out of step by more than ~6 frames, one came
+  back while the other still slid out: livelock, prompt never shown. Original game logic, not from our changes. Now a
+  free channel stays reserved while a connection with action `play` is asking. Found from the code + video timing + a
+  small simulation (0/600 prompt frames before, 571+/600 after); not traced on the console.
+- **FIX 182, `game/sound/989snd/blocksound_handler.cpp`:** SetVolPan/UpdatePitch did not store the new volume/pitch, so
+  Unpause (and a master volume change) restored the values from the START of the sound; and they also woke paused
+  voices (LFOs keep ticking while paused). Test `test/test_sound_pause.cpp` (3 tests, all failed before). The
+  user has not said what the Start sound bug sounds like, so the match is likely, not proven. jak1/jak2 share the code,
+  not rebuilt.
+- If the MUSIC (streamed from VAGWAD.INT) still breaks after Start: look at PauseVAG/UnPauseVAG + the stereo resync in
+  `spustreams.cpp` GetVAGStreamPos. Nothing found there so far.
+- All-languages Desktop zips: started, then paused by the user ("wait for jak 3"). Use `all-languages-package.patch` in a
+  separate copy, never on the card.
+
+### 2026-12-22 later — plant limit 3 -> 2 px, jak1/jak2 rebuilt, all-languages Desktop zips (AI-assisted)
+- User asked for 2 px: `dk_shrub_thin.h` kThinSmallPx = 2.0f. Heaviest desert views draw 21-42% less than with no limit
+  (offline). jak3 NRO `9fb876cd3143e468603d64947e789981`; deployed to the card 2026-12-22 (backup `gk.nro.bak407637aa-3px`).
+- FIX 182 also in jak1 `57900b1f6529adfa3e3cc0761c61bcbc` and jak2 `0cea7fb86651b5d7c0cd1f80f9949ad5` (both on the card since 2026-12-22,
+  backups `jak1.nro.bak4a0bbcd2-pre182`, `jak2.nro.bak3017d34c-pre182`).
+  94 host tests, dk-lint, check-switch jak1/2/3 PASS. None of these three HW-tested.
+- Desktop folder `JAk trilogy all languages 2026-12-22`: every language (all-languages-package.patch), made in a separate
+  copy. NEVER copy it onto the card (card = EN+IT). To repeat: full tracked tree + out/iso_data/decompiler_out copies,
+  goalc `--proj-path <copy> --iso-path <copy>/iso_data/jakN`, and one output folder per game (the zip step archives the
+  whole switch/ folder).
+- Desktop zips verified: archive test, NRO + GAME.CGO md5, one game per zip, no junk. If `zip` writes `1.zip` into the
+  staging folder instead of the target (happened here, cause not looked into), move it.
+
+---
+
+## 2026-12-22 — FIX 180 removed, FIX 183 (desert ground loading), FIX 184 (log writes off the render thread) (AI-assisted)
+
+**Status: on the SD card since 2026-12-22 (jak1 `a48a7448`, jak2 `59e8a257`, jak3 `6248bea5`; backups `*.nro.bak<old md5>-pre185`), NOT committed, NOT HW-tested.**
+- GPU, jak3: the half-res sky is ALREADY on (FIX 148; last log: 28334 half-res frames, 2326 menu frames full-res, 0 fails). The SKY bucket avg 1.5 ms (max 2.1) is the cost AFTER it, blits included. Do not propose it again.
+
+- **FIX 180 removed** (user: plants popping "too annoying"). ShrubDk.cpp + its tests are back to e4368218c, `dk_shrub_thin.h`
+  is gone. Expect the shrub GPU cost of the heaviest desert views to come back.
+- **FIX 183, `loader_chunks.h` + `LoaderStages.cpp`:** the hfrag (jak3 desert ground) and collide stages sent ONE chunk
+  per frame whatever the budget. desert.fr3 ground = 5100 KB indices at 32 KB/frame + 16320 KB vertices at 128 KB/frame
+  = ~290 frames, so the 5 s background prefetch could never finish. Now 256 KB chunks until the budget is used: at most
+  45 frames at the smallest tier if the copies fit in 2 ms (test LoaderChunks). Merc stage left alone (small).
+  The per-texture fence wait was fixed afterwards: FIX 186.
+- **FIX 184, `log_buffer.h` / `log_writer.h` / `run_log.h` / `safe_stdout.h`:** the thread that logged next wrote the
+  buffer to the SD card (write + fsync) every 2 s, nearly always the render thread. Fits the steady 5-8 "cpu" slow
+  frames per 10 s in the last jak3 log (timing match, not traced). Now one background thread writes both logs; crash
+  lines are still written at once by the thread that logs them.
+- **Card state 2026-12-23 12:51:** FIX 183-189 builds copied for jak1/2/3 (md5s below, verified), backups `*.nro.bak<md5>-pre189`; launchers in
+  `NSP/jakN-4cores.nsp`, not installed yet. No `atmosphere/contents` settings files were copied. Not HW-tested, not committed.
+- **FIX 188 update:** the loader is now locked to core 3 (mask 0x8, was "prefer 3, allow all"), and every level load logs proof from the
+  kernel counters: `[cores] loader worked on <level>: now on core 3, N% of its M ms CPU there`. Builds: jak3 49851bde45a77f69fd5c25de1ca1d823,
+  jak2 39ac35b05991a38cde8a32b426b01d19, jak1 1ffb5cac6d4d0055d752cfbf04f0aa7d (these replace all earlier FIX 186-189 md5s).
+- **Launcher NSPs with cores 0-3 (jak1/2/3, NOT HW-tested, not on the card):** `scripts/switch/make_forwarder_nsp.sh` -> `nsp/jakN-4cores.nsp`
+  (not in git). Launcher = nx-hbloader 82b9512 + JAK changes in `scripts/switch/forwarder`; it starts the .nro on the card, so game updates need no
+  new NSP. Same program ids as the installed icons (jak1 is 0589C456EB869000), so horizon-oc profiles keep working. Alternative to the
+  `core3/` settings files: use one or the other. Keys: only the path to the user's prod.keys is passed on.
+- **FIX 189, jak1 Blue Sage's village / Precursor Basin lag (jak1 only, NOT HW-tested, not on the card):** evidence is the 2026-11-19 log
+  (`hw-logs/20261119-1034`), no newer log has the scene. (1) Both load-ahead slots stayed on beach + jungle in village2, so rolling
+  streamed live (2.85 s, `slow setup` 8-12 ms per frame), twice. Now a slot is freed when its level is no longer next to the player
+  (static table + learned routes), village2's list starts with rolling, and far levels are evicted before near ones
+  (`loader/level_neighbors.h`, test LevelNeighbors). (2) FIX 95's spare-time limit read -1.0 ms on all 716 lines: only the GL renderer
+  published it. dk_renderer.cpp now does, for jak1 only (jak3 desert speed untouched), floor 2 ms. Log: `[pf] FIX 189`, `FIX 95 free`.
+  Not explained: one 10 s window near the end of that log with 136 slow "cpu" frames. NRO md5 5115d1ee1440f1f819c01be30beea42c.
+- **FIX 188, thread priorities + 4th core support (all games, NOT HW-tested, not on the card):** Jak 3 game logic spikes. Facts
+  from the last jak3 log: in the `level-update` spikes the EE thread was mostly OFF the CPU (worst frame gap tracks the spike, e.g. 65 ms
+  spike / 81 ms gap), every std::thread runs at priority 0x3B (libnx default), loader and EE float on the same cores 0-2. So the
+  EE queued behind the loader, or behind a lock the loader held (no priority inheritance between equals). Likely, not traced.
+  `game/switch/thread_plan.h`: audio 0x38, IOP 0x39, EE 0x3A, rest unchanged (test ThreadPlan). A/B: `gk_noprio.txt` in the game folder.
+  NOT explained by this: `citizen` spikes (up to 28 ms, windows with 12-16 ms EE CPU per frame) = real CPU work in crowds.
+  Also ruled out: texture pool lock (EE only queues ops), rpc sync loops (they burn CPU), console prints from GOAL (none in gk_stdout).
+- **4th core:** the installed title's NPDM decides (Ounce2NX `config/game.npdm.json`, NetherSX2_nx `launcher/fwd/hbl.json`:
+  highest_cpu_id 3). Our forwarder only has 0-2. Fix without reinstalling: `atmosphere/contents/<program id>/exefs/main.npdm`,
+  made by `scripts/switch/make_core3_npdm.py` (output in `core3/`, not in git). Undo = delete that folder. When bit 3 is granted, only
+  the loader prefers core 3; everything else is kept on 0-2. Log: `[cores] FIX 188 ... core 3 allowed`.
+- **FIX 186, texture uploads no longer waited for one by one (all games, NOT HW-tested, not on the card):** 8 upload slots
+  (`dk_upload_ring.h`, +14 MB of data pool); `submit_upload_cmds` returns at once, `present_frame` waits once
+  (`wait_uploads`) before submitting. `staging_cpu/gpu()` and `upload_cmd_off()` change after every submit: never cache them.
+  A/B: `gk_dksyncupload.txt` in the game's folder = old waits. Log: `[dk] uploads N | cpu waits N, X ms total, max X ms`.
+- **FIX 187, ShrubDk endless loop:** a plant draw with no strips or bad indices never advanced `built_draws` (freeze + memory
+  growth). No shipped level has such a draw (all three games' fr3 scanned), so nobody has hit it.
+- **Test fix:** `ShrubReplay.BuildMatchesLevelData` assumed 4 builds were enough; the build is time-budgeted (FIX 164), so it failed
+  on a busy Mac. It now builds until stable. Do not start several goalc-test at the very same moment: `create_directory` race at startup.
+- **Checked, not bugs:** `[sprtex] MISS` lines = sprite drawn just before its texture finished loading.
+- Stopping `check-switch.sh` does NOT stop its docker container: `docker ps`, then stop that container before building again.
+- **FIX 185, Jak 2 Drill Platform open floor (user: "the floor should not be open"):** the hexagon holes are covered by
+  `drill-catwalk-meshfloor-01.mb` (drill-grate-01, TIE category TRANS). Its bucket has an empty DMA chain by design
+  (Tie3AnotherCategory draws from the master), and FIX 165 (44ad013d3, 2026-11-23) skips empty buckets, so jak2 lost ALL
+  TRANS/WATER tie draws, water shine included (`tie census` all d=0 since). `run_bucket` now runs them when the level has
+  such draws. jak3 unaffected (native TieDk draws them). HW check: `tie census` line shows t... d>0 at the platform.
+- The lift railing theory was wrong (it is hidden at rest by design); its `[lift]` probe was removed again.
+
+## 2026-12-23 — FIX 190: all three games quit at start (caused by FIX 184) (AI-assisted), on the SD card, emulator-tested, NOT HW-tested
+- **Cause:** FIX 184 used `std::thread(...).detach()`. libnx `pthread_detach` always returns ENOSYS, so detach() throws -> terminate ->
+  `_exit(1)` right after `[main] locale initialized`. The launcher NSPs were fine. Host tests cannot see this.
+- **Fix:** `game/switch/log_writer.h` keeps the thread and joins it in an atexit handler. `check-switch.sh` now fails on `.detach()`.
+- **Emulator (Ryujinx, `-r <isolated dir>`, game .nro + data in its sdcard/switch/jakN):** old jak3 reproduces the crash; the new jak1/2/3
+  reach the title/intro, about 60 fps, no FATAL. Core mask is 0x7 there, so it says nothing about the 4th core.
+- **Jak 3 intro sky flashes black in the emulator:** same in the pre185 build and with `gk_dkgl_fullsky.txt`, so not FIX 185-190 and not
+  the half-res sky. Cause unknown; probably emulator-only, check on the Switch.
+- **Card:** jak1 `3b1bac00`, jak2 `dfe46d8f`, jak3 `5571a40a`. Known-good backups: `*-pre185`. DO NOT restore `*-pre189` or
+  `*.broken-boot-1223` (both quit at start). `NSP/` still has the v1 launchers; v2 (with launcher_log.txt) is only in `nsp/` on the Mac.
+
+## 2026-12-23 (afternoon) — first Switch test of FIX 183-190 + FIX 191 (jak1 shrub culling) (AI-assisted)
+- **HW results:** all three games start; core mask 0xf, loader on core 3 in all three. Slow frames: jak1 7.8%, jak2 0.6%, jak3 0.6%.
+  (The "0.0% of its CPU there" part of the loader line is wrong, `now on core 3` is right.)
+- **jak1 drop (123-163 s, village2 + rolling both drawn):** GPU 16-18 ms (tie 7.3, shrub 5.0), build 6.7 ms. Not loading.
+- **FIX 191 `ShrubDk.cpp`:** jak1 drew every shrub of both levels every frame; it now culls by frustum like jak2/3 (off:
+  `sdmc:/gk_noshrubcull.txt`). Index ring stays sized for the whole tree. `tris=` in the shrub line = really drawn now.
+  Host test `ShrubReplay.Jak1CullNeverDropsAVisiblePlant`: 12 directions, no visible strip lost, 39% of indices drawn.
+- jak1 build `9ae6fd6c`, NOT HW-tested. Next if still slow there: tie (up to 774k tris with both levels).
+- FIX 191 jak1 build is on the card as `jak1/jak1.nro` (`9ae6fd6c`), backup `jak1.nro.bak3b1bac00-pre191`.
+- **Icons:** `gk-cover-jakN.jpg` (user's new box art) is now used by the NRO build and by make_forwarder_nsp.sh. The nros built so
+  far still carry gk-logo. `nsp/new-cover/` = the hardware-proven v1 launcher files with only the icon changed (unpacked and compared).
+  The Switch showed the old logo although the v1 NSPs already had box art (same id + version, probably cached): delete the
+  title, reinstall, restart. NSPs built from the current launcher source (launcher_log) have never run on hardware.
+- **Core 3:** loader mask 0x8 in all games = it can only run there. Used 1-4% of the time (loading only).
+
+## 2026-12-23 — FIX 192: jak3 desert loaded ahead in the Spargus garage (AI-assisted)
+- **Log (14:41 session):** garage from 53.5 s; prefetch waited 8 s (FIX 97 gate), then guessed `waspala`, which was dropped when the
+  door opened at 62.8 s. desert ready in 1.12 s, desertb in 1.09 s, both after the door. The loader's CPU part is only ~0.3-0.5 s each,
+  so core 3 alone cannot remove this wait: the levels were requested too late.
+- **Fix (`level_neighbors.h`, `Loader.{h,cpp}`), jak3 only, only while "wasdoors" is held without "desert":** targets = desert then
+  desertb, start after 1 s, budget `pf-gate` 4 ms / 1 MB / 3 dispatches while the frame EMA is < 20 ms, no big-texture deferral, foreign
+  prefetch slots given back, a half-finished gate load is adopted instead of dropped.
+- Not covered: sub-levels while driving (deserta/c/d ...: ~1-1.6 s each, still loaded when the game asks).
+- HW check: `[pf] start: background-caching desert` ~1-2 s after `wasdoors`, then desertb. NOT HW-tested. Build `0f9aba35`.
+
+## 2026-12-23 (evening) - FIX 193: jak1 flashing + lag at Rock Village, new launcher ids (AI-assisted)
+- **HW log (16:49-17:04 sessions):** jak1 still slow with village2 + rolling (GPU 16 ms: tie 6.3, tfrag 5.1, shrub 2.7; build 5.5 ms).
+  The jak3 on the card was still `5571a40a`, so FIX 192 had not been tested.
+- **Flashing:** the tfrag/tie/shrub index ring slots dropped every tree that did not fit and only grew the next time round (3 slots = 3 bad
+  frames, log 96.73-96.76 s `tie index ring slot N`). `dk_index_ring.h` (shared by the three) now grows inside the frame.
+- **Plants invisible for ~15 frames:** shrub chunks are now made by the loader thread (`dk_level_prep.h`, `LevelData::dk_prep`), all games.
+- **Lag:** jak1 tie nodes further than max(200 m, 200 x outline error) use geom 3 (PS2 far model; same palette and bvh, checked per tree).
+  village2 + rolling, all directions: 1007k -> 320k tris. Off: `sdmc:/gk_notielod.txt`. geom 1 = geom 0 in the fr3, geom 2 saves only ~7%.
+- Tests: `DkIndexRing.*`, `TieReplay.FarSceneryIsDrawnOnceAndCheaper`; 111 pass. Emulator: all three alive, 0 fatals, tie frame 1 dropped 112 -> 0.
+- **Card:** jak1 `fd28a479`, jak2 `8af72703`, jak3 `f2775809` (with FIX 192), backups `*-pre193`. NOT HW-tested.
+- **Launchers:** `nsp/new-id/` = proven v1 program, new cover, NEW title ids (the Switch reused the saved picture of the old ids). On the card.
+  The docked horizon-oc profiles for jak1/jak2 were moved to the new ids (backup config.ini.bak-pre-newid).
+
+## 2026-12-23 (night) - FIX 194: sun visible in the jak1 Naughty Dog logo scene + HW results of FIX 192/193 (AI-assisted)
+- **HW (18:31-18:36 sessions), user: "all bugs are fixed":** jak1 village2 + rolling: slow frames per 10 s 273 -> 1, GPU 16.0 -> 13.9 ms, 0 dropped.
+  jak3: desert + desertb `cached (budget pf-gate)` before leaving the garage. Entering the desert: one 10 s window with 108 slow (gpu 104).
+- **FIX 194 `title-obs.gc` (state ndi):** the sun particles of village1 (hour 12) showed on the black background. The scene now removes them
+  and lets time-of-day make them again on exit. Only TIT.DGO changes (`a6f3304c`), no nro/nsp change.
+- Reproduced in Ryujinx only with the card's pc-settings.gc (16:9); with the emulator's 4:3 settings it is hidden. ps2-parts? is not the cause.
+  Also there with nro `3b1bac00` (before FIX 191), so not caused by FIX 191-193.
+- Card: TIT.DGO replaced, backup `TIT.DGO.bak-pre194`. Emulator checked, NOT HW-tested. Desktop zips / release still have the old TIT.DGO.
+
+## 2026-12-24 - licence for the port's own code + bug analysis (AI-assisted). NO source change, nothing fixed yet.
+- **Licence:** `LICENSE-PORT` (permission required, no commercial use; it replaced MIT the same day) + `LICENSING.md` (file lists), `CREDITS.md` points to them. `LICENSE` (OpenGOAL, ISC) unchanged. Lines by
+  Mourad Dardakh (Pokeko) in 37 files stay ISC until they agree. No SPDX headers added.
+- **Proven bugs (fix order):**
+  1. `kmemcard.cpp` `mc_worker_load` / `pc_update_card` / `mc_dispatch_save_async`: a save cut short by a crash or power loss.
+     Second file cut -> load fails (INTERNAL_ERROR) although the first is good. First file cut -> slot shows empty although the second is good, and
+     the next save gets count 1, so loading then returns the OLD save. Host test on the real code. OpenGOAL's code has the same logic.
+  2. `Loader.cpp:1777` `unload_level_gpu_objects`: FIX 103 shares one GPU id between a pool and a non-pool copy; the non-pool copy queues the id for
+     deletion even when `unload_texture_if_idle` just said "keep it". `m_deferred_unloads` also keeps only the first page per id. Files with
+     such sharing: jak1 24/25, jak2 139/148, jak3 226/274. HW log jak2: 9 draws with a deleted id (`slot=4294967295`, lwidea bike).
+  3. `Loader.cpp` `set_want_levels` (~480): `m_prefetch_discard` is cleared while the loader thread still reads that file, so the unwanted level is
+     staged and the game's request is overwritten. `prefetch: abandoned` = 0 in ~60 HW logs.
+  4. `platform.cpp:820` `switch_net_log_init`: without `gk_log_host.txt` it still tries 192.168.0.30:9000: ~2 s at every start, also in the release.
+  5. `LoaderStages.cpp:1532`: Mac/PC only, u32 pointer + byte offset (4x too far) for RGBA textures over 512 KB.
+- **Likely, not proven:** `jak3/dvd_driver.cpp` `read_from_file` reads the card without `SWITCH_FS_LOCK` (jak1/jak2 take it); `asm_funcs_arm64.s` lacks
+  OpenGOAL's x25/x26 save (`df36120ed`, 22 Dec); `HfragDk` `record_world` may use a freed level when no new frame arrives during an unload.
+- **Small:** `HfragDk` `load_level` never releases the old montage buffer (17 KB per desert load, every frame if its render targets fail);
+  `upload_rgba8`/`upload_bcn` keep the memory range when the submit fails; `fopen` used as "exists" and never closed; frame grab always in jak2/.
+- **Not read:** ocean, Merc/Direct/Eye/Sky passes, most of `dkgl_frame.cpp`, most GOAL changes, Python scripts. Static analyzer and
+  ASan/UBSan tests were still running when this was written.
+
+## 2026-12-24 (later) - FIX 195-200: the nine bugs above are fixed (AI-assisted). NOT on the card, NOT HW-tested, not committed.
+- **195 saves** (`kmemcard.cpp`): both files of a slot are checked (`mc_bank_is_intact`), newest undamaged one wins for show/load/save;
+  a skipped "unchanged" save no longer flips the bank.
+- **196 cancelled background load** (`loader_request.h`, `Loader.cpp` `m_file_in_flight`): cancel is remembered until the file read ends.
+- **197 shared textures** (`TexturePool`, `unload_level_gpu_objects`): an id is deleted only when no pool entry still holds it.
+- **198 live log** (`net_log_host.h`, `platform.cpp`): off unless `sdmc:/gk_log_host.txt` has an address (or nxlink start). To use it again:
+  put `192.168.0.30:9000` in that file.
+- **199 jak3 SD lock** (`dvd_driver.cpp`, `iso_cd.cpp`); level files are read in 512 KB slices (`read_binary_file_sliced`) so the lock is
+  never held for a whole file.
+- **200 desert ground** (`HfragDk`): one montage buffer per slot, `on_level_unload` drops the level pointer, 60 frames between failed tries.
+- Also: `LoaderStages.cpp` row offset (Mac/PC), `asm_funcs_arm64.s` saves x25/x26 (OpenGOAL `df36120ed`).
+- **Tests:** `test_bug_fixes_195_200.cpp` (12) + x25/x26 in `test_goal_trampolines_arm64.cpp`; ASan/UBSan clean. ARM and texture tests fail
+  on the old code. `Jak1KernelTest.*` crashes on this Mac (exit 132), same with the old ARM code.
+- **Builds:** jak1 `1d9b734d`, jak2 `dac95e0c`, jak3 `d9523d93`; all three start in Ryujinx, 0 fatals. The dark "JAK II" logo there is also in
+  the card's build `8af72703`.
+- HW check: `[net] live log off` in the run log, `prefetch: abandoned` may now appear, no `slot=4294967295`, music/voices fine in jak3.
+- **2026-12-24, card:** FIX 195-200 nros copied (jak1 `1d9b734d`, jak2 `dac95e0c`, jak3 `d9523d93`), backups `*-pre195`. Same files as release
+  v.1.1.8-Beta-deko3D. NOT HW-tested. README steps 3-4 (SD copy, NSP) added; the script's launcher (with launcher_log.txt) is not HW-tested.
+
+### 2026-12-24 (evening) - all-languages Desktop zips refreshed to v.1.1.8 (AI-assisted)
+- User: jak1 with FIX 194-200 "is perfect" on the Switch. jak2/jak3 not reported yet.
+- `~/Desktop/JAk trilogy all languages 2026-12-22`: jak1/2/3.zip = v.1.1.8 nros + all-languages data + `NSP/jakN-4cores.nsp` (nsp/new-id).
+  jak1.nro / jak2.nro / gk.nro (jak3), the names the launchers open. TIT.DGO `a6f3304c` (FIX 194) included. NEVER copy onto the card (EN+IT only).
+- Checked: every file CRC against its source, all three packages start in the emulator (~45 s, 0 fatals).
+
+### 2026-12-24 (evening) - repo clean-up (AI-assisted)
+- Moved: 8 finished plans/briefs from the root to `docs/history/`; `decode_relr.py`, `dump_mod0.py`, `nro2elf.py` to `scripts/switch/debug/`.
+- Deleted (can be made again): `build-switch/`, `build-switch-jak3/sd-card`, `build/Release`, compiler logs, old launchers (`nsp/new-id` = the ones in use).
+- Kept: per-game builds, `build-host`, `out`, `iso_data`, `decompiler_out`, `hw-logs`, `switch-crash-reports`, `nsp/card-backup-20261223`.
+
+## 2026-12-25 - FIX 201: jak2 save picture + jak3 title menu layout (AI-assisted). Emulator-tested, ON THE CARD (backups GAME.CGO.bak-pre201), NOT HW-tested, not committed.
+- **Symptoms:** jak2 Load Game: the 4 tiles of the level picture overlapped, "Game 4" sat on the frame bar. jak3 title menu: panel too tall, hid the ring's bars.
+- **Cause:** `update-video-hacks` (`pckernel.gc`, since a9f1efaee) forced `aspect16x9` every frame, but the console runs with `use-vis? #f`, where
+  all PC menu/HUD code expects `aspect4x3` and does the 16:9 correction itself. Result: corrected twice (tile step 48*0.75=36 instead of 48).
+  The override was not needed for the picture shape (that was J9, the shader pick).
+- **Fix:** force `aspect4x3` there (jak2 + jak3); jak3 `blit-displays.gc` skips the PS2 4:3 bars on a 16:9 screen.
+- **Files to copy:** only GAME.CGO (jak2 `69183d3c`, jak3 `8bf46ee8`). jak2 TSZ.DGO (test zone) was also rebuilt, not needed. No nro/nsp change.
+- Also changes (now as upstream OpenGOAL): jak2 HUD offsets, jak3 title logo a bit larger, jak3 turret/prebot/power-game camera distances. HW check those.
+- `pc-settings.gc` now saves `aspect-state aspect4x3 16 9 #f`: correct, do NOT "fix" it back. Supersedes the settings advice in DKGL_TODO (a).
+- One emulator crash inside Ryujinx's Vulkan code while two emulators ran at once; not seen when run alone.

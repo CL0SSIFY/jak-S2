@@ -75,6 +75,8 @@ struct DrawCmd {
   int8_t etie = -1;  // T77: >= 0 = tie envmap shine draw, index into FrameDraws::etie
   int8_t etie_base = -1;  // T97: >= 0 = envmap BASE pass (ETIE_BASE shader), index into
                           // FrameDraws::etie (same EtieParams; the base shader ignores tint)
+  // Jak X plants (AI-assisted): alpha *= clamp(1 + fade_bias - depth * fade_slope); 0, 0 = no fade
+  float fade_bias = 0.f, fade_slope = 0.f;
   uint8_t range = 0;  // §7.2 phase 1: record split tag (pass index; tie uses 2 per pass).
                       // record_world draws everything; record_pass(range) draws only the
                       // matching draws, so jak2 can record each pass at its GL bucket.
@@ -118,6 +120,10 @@ void arm_replay_dump(const char* dir, int frames);
 // AI-assisted: gen-2 (jak2/jak3) occlusion string of the level for this pass (see
 // TFragmentDk.cpp), or nullptr.
 const uint8_t* occlusion_string(int pass);
+
+// Jak X (AI-assisted): same x/y shift as background_common.cpp first_tfrag_draw_setup, for a view
+// that is not centred on the screen. No-op for the other games.
+void jakx_camera_offset(std::array<math::Vector4f, 4>* pc_camera, const math::Vector4f& hvdf_off);
 
 // deko3d side (dk_tfrag_record.cpp): record frame_draws() into dkdev::cmd_handle().
 // Signature matches dkdev::set_world_recorder.

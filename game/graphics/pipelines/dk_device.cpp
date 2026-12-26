@@ -12,9 +12,11 @@
 
 #if defined(__SWITCH__)
 
+#include "game/graphics/pipelines/dk_upload_ring.h"
 #include "game/graphics/pipelines/dk_device.h"
 
 #include <deko3d.h>
+#include "game/switch/log_paths.h"  // FIX 186
 #include <malloc.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +43,9 @@
 #include "dksh/sprite3_vert_dksh.h"  // T79
 #include "dksh/sprite3_frag_dksh.h"
 #include "dksh/sprite3_ez_frag_dksh.h"  // #17 early-Z sprite variant
+#include "dksh/sprite_lowres_vert_dksh.h"  // FIX 177: 540p particle layer
+#include "dksh/sprite_lowres_depth_frag_dksh.h"
+#include "dksh/sprite_lowres_comp_frag_dksh.h"
 #include "dksh/direct_vert_dksh.h"  // T80
 #include "dksh/direct_frag_dksh.h"
 #include "dksh/eye_vert_dksh.h"  // T82
@@ -114,7 +119,8 @@ constexpr uint32_t kCmdSlice = 1024 * 1024;  // per in-flight frame
 // so the upload region starts at kFbNum * kCmdSlice and is 0x4000 (16 KB) wide.
 constexpr uint32_t kCmdUpload = 0x4000;                              // 16 KB upload command region
 constexpr uint32_t kOffUpload = kFbNum * kCmdSlice;                  // 0x20000
-constexpr uint32_t kOffStaging = kOffUpload + kCmdUpload;           // 0x24000
+// FIX 186 (AI-assisted): kSlots command + staging areas (dk_upload_ring.h), 8 x (16 KB + 2 MB).
+constexpr uint32_t kOffStaging = kOffUpload + dkupload::kSlots * kCmdUpload;
 constexpr uint32_t kStagingMax = 512 * 1024 * 4;  // up to 512x1024 RGBA splash
 // T06/T22b/T34a: descriptor region + UBO area (and, T34a, the sampler region) live in the
 // data pool after the staging buffer. The order is:
@@ -131,7 +137,7 @@ constexpr uint32_t kStagingMax = 512 * 1024 * 4;  // up to 512x1024 RGBA splash
 // must match dktexgpu::kMaxTexSlots (dk_texture_gpu.cpp), which sizes the store and the
 // s_images[] array.
 constexpr uint32_t kMaxTexImages = 4096;
-constexpr uint32_t kOffDesc = kOffStaging + kStagingMax;  // 0x224000, naturally 0x20-aligned
+constexpr uint32_t kOffDesc = kOffStaging + dkupload::kSlots * kStagingMax;  // 0x20-aligned
 constexpr uint32_t kDescBytes = 0x100 + kMaxTexImages * DK_IMAGE_DESCRIPTOR_ALIGNMENT;  // 0x20100
 constexpr uint32_t kOffUbo = kOffDesc + kDescBytes;       // 0x244100, 0x100-aligned
 constexpr uint32_t kUboBytes = 0x80000;  // T20: 512 KB UBO ring = kFbNum (2) frames x 256 KB segments
@@ -175,7 +181,19 @@ static_assert(kOffDkglSamplers % DK_SAMPLER_DESCRIPTOR_ALIGNMENT == 0, "dkgl sam
 // recorders -- the deeper Catacombs tunnels are simply missing ("tunnel disappears after
 // the first one", user report). Heap free at that moment was ~1.6 GB, so +128 MB is safe.
 // 0x20000000 is a DK_MEMBLOCK_ALIGNMENT multiple.
-constexpr uint32_t kPoolBytes = 512 * 1024 * 1024;  // FIX 158: 512 MB = 2048 x 256 KB size classes
+// Jak X on Switch 2 (AI-assisted): the first hardware run peaked at 494 MB with 2 failed
+// allocations while 6.4 GB of heap stayed free, so it gets 1 GB. Everything else keeps 512 MB.
+uint32_t level_pool_bytes() {
+  if ((int)g_game_version == 4) {  // GameVersion::JakX, forward-declared above
+    // Jak X peaks at ~500 MB. Switch 1 has ~3.1 GB for everything, so only a little more there.
+#if defined(__SWITCH2__)
+    return 1024u * 1024 * 1024;
+#else
+    return 640u * 1024 * 1024;
+#endif
+  }
+  return 512u * 1024 * 1024;  // FIX 158: 2048 x 256 KB size classes
+}
   // T05: one memblock for shader code, sized to fit both splash shaders with room to
   // spare. A .dksh's code section is small (the control stays in its static embedding).
   constexpr uint32_t kCodePool = 64 * 1024;
@@ -219,6 +237,11 @@ DkFence s_sliceFence[kFbNum];
 
 // T18: the per-upload fence. Initialized and waited on the same way as s_sliceFence.
 DkFence s_uploadFence;
+// FIX 186: one fence per upload slot.
+dkupload::Ring s_uploadRing;
+DkFence s_uploadSlotFence[dkupload::kSlots];
+bool s_uploadWedged = false;
+UploadStats s_uploadStats;
 
 // On-demand frame grab (AI-assisted, wifi diagnostics): R3+Plus arms a one-shot copy of
 // the presented swapchain image into a CPU-readable memblock, recorded at the end of
@@ -267,6 +290,8 @@ DkShader s_spriteVsh, s_spriteFsh;  // T79
 bool s_have_sprite = false;
 DkShader s_spriteFshEz;  // #17
 bool s_have_sprite_ez = false;
+SpriteLowresShaders s_spriteLowres;  // FIX 177
+bool s_have_sprite_lowres = false;
 DkShader s_directVsh, s_directFsh;  // T80
 bool s_have_direct = false;
 DkShader s_eyeVsh, s_eyeFsh;  // T82
@@ -612,6 +637,7 @@ void shutdown() {
   s_have_merc = false;   // T78
   s_have_sprite = false; // T79
   s_have_sprite_ez = false;
+  s_have_sprite_lowres = false;
   s_have_direct = false; // T80
   s_have_eye = false;  // T82
   s_have_ocean_common = false;  // T95
@@ -701,7 +727,7 @@ bool init(int fb_width, int fb_height) {
 
   // Budget check BEFORE any big allocation (see file comment).
   const unsigned long long need = (unsigned long long)kSwapImages * fbSize + kDataPool + kCodePool +
-                                  kPoolBytes + depthSize;  // T54: + pool, T60: + depth
+                                  level_pool_bytes() + depthSize;  // T54: + pool, T60: + depth
   const HeapInfo h = heap_info();
   if (h.total_free() < need + kMinHeadroom) {
     switch_run_logf("[dk] heap check FAILED: need %llu MB + %llu MB headroom, free %llu MB", need >> 20,
@@ -743,12 +769,12 @@ bool init(int fb_width, int fb_height) {
   // make_block adds it to the s_pool_bytes accounting. Inert:
   // nothing acquires yet (the first consumer is a P3 renderer). A failed memblock is not fatal --
   // we log it, leave s_poolMem null, and continue (the game still boots and draws the splash).
-  s_poolMem = make_block(kPoolBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "bufferpool");
+  s_poolMem = make_block(level_pool_bytes(), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "bufferpool");
   if (s_poolMem) {
     s_bufferPool.init((uint8_t*)dkMemBlockGetCpuAddr(s_poolMem),
-                      dkMemBlockGetGpuAddr(s_poolMem), kPoolBytes);
-    switch_run_logf("[dk] buffer pool %u MB ready (%u chunks x 256 KB)", kPoolBytes >> 20,
-                    kPoolBytes / (256u * 1024u));
+                      dkMemBlockGetGpuAddr(s_poolMem), level_pool_bytes());
+    switch_run_logf("[dk] buffer pool %u MB ready (%u chunks x 256 KB)", level_pool_bytes() >> 20,
+                    level_pool_bytes() / (256u * 1024u));
   } else {
     switch_run_logf("[dk] buffer pool UNUSABLE (memblock failed) — continuing without pool");
   }
@@ -1127,6 +1153,16 @@ bool init(int fb_width, int fb_height) {
                         s_have_etie_base ? "ok" : "FAILED", (code_off + 1023) / 1024);
       }
     }
+    // FIX 177 (AI-assisted): 540p particle layer. Optional: without it particles stay full-res.
+    s_have_sprite_lowres =
+        load_shader(&s_spriteLowres.vsh, sprite_lowres_vert_dksh, sprite_lowres_vert_dksh_size,
+                    &code_off) &&
+        load_shader(&s_spriteLowres.depth_fsh, sprite_lowres_depth_frag_dksh,
+                    sprite_lowres_depth_frag_dksh_size, &code_off) &&
+        load_shader(&s_spriteLowres.comp_fsh, sprite_lowres_comp_frag_dksh,
+                    sprite_lowres_comp_frag_dksh_size, &code_off);
+    switch_run_logf("[dk] low-res particle shaders %s, code used %u KB",
+                    s_have_sprite_lowres ? "ok" : "FAILED", (code_off + 1023) / 1024);
   }
   memset(s_sliceFence, 0, sizeof(s_sliceFence));
   memset(&s_uploadFence, 0, sizeof(s_uploadFence));
@@ -1268,8 +1304,12 @@ CopyResult copy_to_gpu(uint64_t gpu_dst, const void* src, uint32_t size) {
   const uint8_t* base = static_cast<const uint8_t*>(src);
   // The staging area is a CPU-visible, GPU-cached region in the data pool. Its CPU and
   // GPU addresses share the same byte offset (kOffStaging) into s_dataMem.
-  uint8_t* staging_cpu = (uint8_t*)dkMemBlockGetCpuAddr(s_dataMem) + kOffStaging;
-  const DkGpuAddr staging_gpu = dkMemBlockGetGpuAddr(s_dataMem) + kOffStaging;
+  // FIX 186: the current upload slot is never in use by the GPU; this path waits, so it stays free.
+  const uint32_t up_slot = s_uploadRing.current();
+  uint8_t* staging_cpu =
+      (uint8_t*)dkMemBlockGetCpuAddr(s_dataMem) + kOffStaging + up_slot * kStagingMax;
+  const DkGpuAddr staging_gpu =
+      dkMemBlockGetGpuAddr(s_dataMem) + kOffStaging + up_slot * kStagingMax;
   // Each chunk is at most kStagingMax bytes. Chunk count is computed with uint64 to
   // avoid a 32-bit overflow if `size + kStagingMax - 1` crosses 0xFFFFFFFF.
   const uint32_t chunk_max = (uint32_t)kStagingMax;
@@ -1287,7 +1327,7 @@ CopyResult copy_to_gpu(uint64_t gpu_dst, const void* src, uint32_t size) {
     const uint32_t chunk = (rem < chunk_max) ? rem : chunk_max;
     memcpy(staging_cpu, base + off, chunk);
     dkCmdBufClear(s_cmd);
-    dkCmdBufAddMemory(s_cmd, s_dataMem, kOffUpload, kCmdUpload);
+    dkCmdBufAddMemory(s_cmd, s_dataMem, kOffUpload + up_slot * kCmdUpload, kCmdUpload);
     dkCmdBufCopyBuffer(s_cmd, staging_gpu, dst + (DkGpuAddr)off, chunk);
     const DkQueue uq = upload_queue();  // T58
     dkQueueSubmitCommands(uq, dkCmdBufFinishList(s_cmd));
@@ -1505,6 +1545,10 @@ void gpu_mark(int i) {
   }
 }
 
+unsigned rec_slice() {
+  return s_recSlice;
+}
+
 double gpu_mark_ms(int i) {
   return (i >= 0 && i < kGpuMarks) ? s_gpuMarkMs[i] : -1.0;
 }
@@ -1592,6 +1636,37 @@ void record_pcrtc() {
   dkCmdBufBindVtxAttribState(s_cmd, nullptr, 0);
   dkCmdBufBindVtxBufferState(s_cmd, nullptr, 0);
   dkCmdBufDraw(s_cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+}
+
+// FIX 186: bounded wait for one upload slot (T51: never hang the render thread on a dead queue).
+static bool wait_upload_slot(uint32_t slot) {
+  if (s_uploadWedged) {
+    return false;
+  }
+  const u64 t0 = armGetSystemTick();
+  const DkResult r = dkFenceWait(&s_uploadSlotFence[slot], 1000000000LL);  // 1 s, in ns
+  const double ms = ms_since(t0);
+  s_uploadStats.waits++;
+  s_uploadStats.wait_ms += ms;
+  if (ms > s_uploadStats.max_wait_ms) {
+    s_uploadStats.max_wait_ms = ms;
+  }
+  if (r != DkResult_Success) {
+    s_uploadWedged = true;
+    switch_run_logf("[dk] upload fence wait FAILED (DkResult %d) - uploads disabled", (int)r);
+    return false;
+  }
+  return true;
+}
+
+static void wait_uploads() {
+  s_uploadRing.drain(wait_upload_slot);
+}
+
+UploadStats take_upload_stats() {
+  const UploadStats r = s_uploadStats;
+  s_uploadStats = {};
+  return r;
 }
 
 FrameTiming present_frame(bool show_splash) {
@@ -1760,6 +1835,7 @@ FrameTiming present_frame(bool show_splash) {
   ft.record_ms = ms_since(t);
 
   t = armGetSystemTick();
+  wait_uploads();  // FIX 186: this frame may sample textures uploaded since the last one
   dkQueueSubmitCommands(s_queue, list);
   dkQueuePresentImage(s_queue, s_swap, img);
   s_prevImg = img;
@@ -1789,36 +1865,41 @@ DkDevice device_handle() { return s_dev; }
 DkQueue queue_handle() { return s_queue; }
 DkCmdBuf cmd_handle() { return s_cmd; }
 
-uint8_t* staging_cpu() { return (uint8_t*)dkMemBlockGetCpuAddr(s_dataMem) + kOffStaging; }
-DkGpuAddr staging_gpu() { return dkMemBlockGetGpuAddr(s_dataMem) + kOffStaging; }
+// FIX 186: these three move to the next slot after every submit_upload_cmds: never keep the result.
+uint8_t* staging_cpu() {
+  return (uint8_t*)dkMemBlockGetCpuAddr(s_dataMem) + kOffStaging +
+         s_uploadRing.current() * kStagingMax;
+}
+DkGpuAddr staging_gpu() {
+  return dkMemBlockGetGpuAddr(s_dataMem) + kOffStaging + s_uploadRing.current() * kStagingMax;
+}
 uint8_t* data_cpu() { return (uint8_t*)dkMemBlockGetCpuAddr(s_dataMem); }
 
-uint32_t upload_cmd_off() { return kOffUpload; }
+uint32_t upload_cmd_off() { return kOffUpload + s_uploadRing.current() * kCmdUpload; }
 uint32_t upload_cmd_size() { return kCmdUpload; }
 
 // T51 (AI-assisted): bounded wait. The T49 hardware run hung forever on the first texture
 // upload (dkFenceWait(-1) never returned, render thread frozen, no log). A 1 s timeout turns
 // that into one log line + "skip": after a timeout the queue is treated as wedged and every
 // later upload is refused (returns false) instead of submitting more work behind it.
+// FIX 186 (AI-assisted): no longer waits for this copy; see dk_upload_ring.h. The frame submit waits
+// (wait_uploads). gk_dksyncupload.txt in the game's folder = wait for every copy, as before.
 bool submit_upload_cmds(DkCmdList list) {
-  static bool s_wedged = false;
-  if (s_wedged) {
+  if (s_uploadWedged) {
     return false;
   }
+  static const bool s_sync = access(SWITCH_LOG_PATH("gk_dksyncupload.txt"), F_OK) == 0;
+  DkFence* fence = &s_uploadSlotFence[s_uploadRing.current()];
   const DkQueue uq = upload_queue();  // T58
   dkQueueSubmitCommands(uq, list);
-  dkQueueSignalFence(uq, &s_uploadFence, /*flush*/ true);
+  dkQueueSignalFence(uq, fence, /*flush*/ true);
   // T52 (AI-assisted) ROOT CAUSE of the T49/T51 upload hang: dkQueueSignalFence's `flush`
   // only flushes GPU CACHES; the commands stay in the CPU-side queue until dkQueueFlush.
   // deko3d's own dkQueueWaitIdle = signalFence(true) + flush() + wait (dk_queue.cpp L359).
   dkQueueFlush(uq);
-  const DkResult r = dkFenceWait(&s_uploadFence, 1000000000LL);  // 1 s, in ns
-  if (r != DkResult_Success) {
-    s_wedged = true;
-    switch_run_logf("[dk] upload fence wait FAILED (DkResult %d) - uploads disabled", (int)r);
-    return false;
-  }
-  return true;
+  s_uploadStats.uploads++;
+  const bool ok = s_uploadRing.submitted(wait_upload_slot);
+  return s_sync ? s_uploadRing.drain(wait_upload_slot) && ok : ok;
 }
 
 // T22b: P2.3 texture-pool accessors. The image-descriptor slot i for a live texture
@@ -1858,6 +1939,12 @@ bool sprite_fsh_early(DkShader* out) {  // #17
     *out = s_spriteFshEz;
   }
   return s_have_sprite_ez;
+}
+bool sprite_lowres_shaders(SpriteLowresShaders* out) {  // FIX 177
+  if (s_have_sprite_lowres) {
+    *out = s_spriteLowres;
+  }
+  return s_have_sprite_lowres;
 }
 DkShader direct_vsh() { return s_directVsh; }  // T80
 DkShader direct_fsh() { return s_directFsh; }

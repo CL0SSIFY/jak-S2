@@ -25,25 +25,22 @@ DkDevice device_handle();
 DkQueue queue_handle();
 DkCmdBuf cmd_handle();
 
-//! CPU + GPU pointers to the upload staging area (kOffStaging into s_dataMem),
-//! the same region copy_to_gpu() fills before each chunk.
+//! CPU + GPU pointers to the current 2 MB upload staging slot in s_dataMem. FIX 186: it changes
+//! after every submit_upload_cmds(), so ask again for each upload.
 uint8_t* staging_cpu();
 DkGpuAddr staging_gpu();
 
 //! CPU pointer to the start of the data memblock (s_dataMem).
 uint8_t* data_cpu();
 
-//! The dedicated upload command region: its byte offset (kOffUpload) and size
-//! (kCmdUpload) into the command memory — the same region copy_to_gpu() re-records
-//! per chunk, kept distinct from the per-frame cmd slices that present_frame owns.
+//! The current upload slot's command region: byte offset and size in the data memblock, distinct
+//! from the per-frame cmd slices that present_frame owns. Changes like staging_cpu().
 uint32_t upload_cmd_off();
 uint32_t upload_cmd_size();
 
-//! Submit `list`, signal the upload fence (flushed) and wait on it -- exactly the
-//! T18 tail of copy_to_gpu(): dkQueueSubmitCommands + dkQueueSignalFence
-//! (s_uploadFence, true) + dkFenceWait. Render-thread only.
-//! T51: waits at most 1 s; returns false on timeout/error (then every later call returns
-//! false without submitting - the queue is treated as wedged).
+//! Submit `list` to the upload queue. Render-thread only. FIX 186: does NOT wait for the copy; it
+//! is finished before the next frame is submitted (present_frame), so frames may sample it.
+//! T51: false when the GPU stopped answering (waits are at most 1 s; uploads then stay off).
 bool submit_upload_cmds(DkCmdList list);
 
 // T22b: P2.3 texture-pool accessors. desc_off()/desc_slot_stride() expose the
@@ -82,6 +79,11 @@ DkShader sprite_fsh();
 bool sprite_shaders_loaded();
 // #17 (AI-assisted): early-Z sprite fragment shader (only for draws without depth write).
 bool sprite_fsh_early(DkShader* out);
+// FIX 177 (AI-assisted): 540p particle layer: full-screen vertex, depth copy, blend back.
+struct SpriteLowresShaders {
+  DkShader vsh, depth_fsh, comp_fsh;
+};
+bool sprite_lowres_shaders(SpriteLowresShaders* out);
 // T80: direct pair (menus, HUD text, subtitles).
 DkShader direct_vsh();
 DkShader direct_fsh();

@@ -76,6 +76,15 @@ void GLAPIENTRY dkgl_glDepthFunc(GLenum func) { depth_func(func); }
 void GLAPIENTRY dkgl_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
   viewport(x, y, width, height);
 }
+// Jak X (AI-assisted): split screen scissor, car paint texture size
+void GLAPIENTRY dkgl_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+  scissor(x, y, width, height);
+}
+void GLAPIENTRY dkgl_glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname,
+                                              GLint* params) {
+  (void)target;
+  get_tex_level_parameteriv(level, pname, params);
+}
 void GLAPIENTRY dkgl_glClearColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha) {
   clear_color(red, green, blue, alpha);
 }
@@ -325,6 +334,10 @@ void install_glad() {
       reinterpret_cast<PFNGLDEPTHFUNCPROC>(reinterpret_cast<void*>(&dkgl_glDepthFunc));
   glad_glViewport =
       reinterpret_cast<PFNGLVIEWPORTPROC>(reinterpret_cast<void*>(&dkgl_glViewport));
+  glad_glScissor =
+      reinterpret_cast<PFNGLSCISSORPROC>(reinterpret_cast<void*>(&dkgl_glScissor));
+  glad_glGetTexLevelParameteriv = reinterpret_cast<PFNGLGETTEXLEVELPARAMETERIVPROC>(
+      reinterpret_cast<void*>(&dkgl_glGetTexLevelParameteriv));
   glad_glClearColor =
       reinterpret_cast<PFNGLCLEARCOLORPROC>(reinterpret_cast<void*>(&dkgl_glClearColor));
   glad_glClear = reinterpret_cast<PFNGLCLEARPROC>(reinterpret_cast<void*>(&dkgl_glClear));
@@ -471,7 +484,7 @@ void install_glad() {
   // spec text says "(23)"/"(6)"; T104b's subset has 24 entries, T105 adds 30, the review
   // adds glGetIntegerv -> 55. T126 adds the 5 renderbuffer calls (GlowRenderer).
   switch_run_logf("[dkgl] glad overrides: buffers/vao/state (24) + textures/programs (30) + "
-                  "glGetIntegerv + Generic2 (4) + depth-cue/shadow (6) + far ocean (8) + renderbuffers (5) + samplers (4) = %d", 82);
+                  "glGetIntegerv + Generic2 (4) + depth-cue/shadow (6) + far ocean (8) + renderbuffers (5) + samplers (4) + jakx (2) = %d", 84);
 }
 
 }  // namespace dkgl

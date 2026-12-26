@@ -428,7 +428,12 @@ void Merc2::handle_pc_model(const DmaTransfer& setup,
   // Look up the model by name in the loader.
   // This will return a reference to this model's data, plus a reference to the level's data
   // for stuff shared between models of the same level
-  auto model_ref = render_state->loader->get_merc_model(name);
+  // jak x also sends the level, because several car levels can have the same part.
+  char level_name[33] = {};
+  if (render_state->version == GameVersion::JakX) {
+    memcpy(level_name, setup.data + 96, 32);
+  }
+  auto model_ref = render_state->loader->get_merc_model(name, level_name[0] ? level_name : nullptr);
   if (!model_ref) {
     // it can fail, if the game is faster than the loader. In this case, we just don't draw.
     stats->num_missing_models++;
@@ -698,17 +703,26 @@ void Merc2::handle_pc_model(const DmaTransfer& setup,
   if (s_merc_log) {
     static std::unordered_map<u64, u32> s_calls;
     static u32 s_lines = 0;
+    // FIX 178 (AI-assisted): count EVERY dark draw, not 1 in 120. The game darkens destroyed
+    // cars through their lights, so dark=0 with a black car on screen means a renderer bug.
+    static std::unordered_map<u64, u32> s_dark;
+    if (current_lights.ambient.x() + current_lights.ambient.y() + current_lights.ambient.z() <
+        0.45f) {
+      s_dark[hash]++;
+    }
     if (s_lines < 6000 && (s_calls[hash]++ % 120) == 0) {
       s_lines++;
       const auto& L = current_lights;
       // J18 (AI-assisted): w1/w2 added -- the sink/despawn fade state was never captured
       // ([mercprobe] only fires at spawn, where w1=0 for cars).
       switch_run_logf("[merclog] %s w1=%u w2=%u amb=%.2f,%.2f,%.2f c0=%.2f,%.2f,%.2f "
-                      "c1=%.2f,%.2f,%.2f c2=%.2f,%.2f,%.2f d0=%.2f,%.2f,%.2f",
+                      "c1=%.2f,%.2f,%.2f c2=%.2f,%.2f,%.2f d0=%.2f,%.2f,%.2f dark=%u/120",
                       model->name.c_str(), (unsigned)L.w1, (unsigned)L.w2, L.ambient.x(),
                       L.ambient.y(), L.ambient.z(), L.color0.x(), L.color0.y(), L.color0.z(),
                       L.color1.x(), L.color1.y(), L.color1.z(), L.color2.x(), L.color2.y(),
-                      L.color2.z(), L.direction0.x(), L.direction0.y(), L.direction0.z());
+                      L.color2.z(), L.direction0.x(), L.direction0.y(), L.direction0.z(),
+                      (unsigned)s_dark[hash]);
+      s_dark[hash] = 0;
     }
   }
 #endif
@@ -1030,7 +1044,11 @@ void Merc2::handle_setup_dma(DmaFollower& dma, SharedRenderState* render_state) 
     ASSERT(nothing.vif1() == 0);
   } else {
     auto second = dma.read_and_advance();
-    ASSERT(second.size_bytes == 48);  // setting up test/zbuf register.
+    if (render_state->version == GameVersion::JakX) {
+      ASSERT(second.size_bytes == 80);  // test, zbuf, frame and scissor
+    } else {
+      ASSERT(second.size_bytes == 48);  // setting up test/zbuf register.
+    }
     // todo z write mask stuff.
     auto nothing = dma.read_and_advance();
     ASSERT(nothing.size_bytes == 0);

@@ -87,6 +87,10 @@ void begin_bucket() {
   for (auto& b : g_ubo_bindings) {
     b = UboBinding{};  // TODO #5: a stale bone range must never leak into the next bucket
   }
+  // FIX 178 (AI-assisted, J18): Merc2 binds its first texture BEFORE it selects a unit. A
+  // bucket that ended on unit 10 (Tie3 setup without its draw) sent that bind to unit 10, and
+  // the model's first draw sampled whatever unit 0 still held (jak2 Dead Town walls/bridge).
+  g_active_texture_unit = 0;
   reset_emit_cache();  // T106: re-emit ALL state on the next draw (bucket boundary)
 }
 
@@ -180,6 +184,8 @@ bool cap_lookup(u32 cap, bool* out) {
     *out = g_shadow.primitive_restart;
   } else if (cap == gl::STENCIL_TEST) {  // T113
     *out = g_shadow.stencil_test;
+  } else if (cap == gl::SCISSOR_TEST) {  // Jak X split screen
+    *out = g_shadow.scissor_test;
   } else {
     return false;
   }
@@ -197,6 +203,8 @@ bool set_cap(u32 cap, bool value) {
     g_shadow.depth_test = value;
   } else if (cap == gl::STENCIL_TEST) {
     g_shadow.stencil_test = value;
+  } else if (cap == gl::SCISSOR_TEST) {
+    g_shadow.scissor_test = value;
   } else {
     g_shadow.primitive_restart = value;
   }
@@ -265,6 +273,12 @@ void viewport(int x, int y, int w, int h) {
   g_shadow.vp_w = w;
   g_shadow.vp_h = h;
 }
+void scissor(int x, int y, int w, int h) {
+  g_shadow.sc_x = x;
+  g_shadow.sc_y = y;
+  g_shadow.sc_w = w;
+  g_shadow.sc_h = h;
+}
 void clear_color(float r, float g, float b, float a) {
   g_shadow.clear_color[0] = r;
   g_shadow.clear_color[1] = g;
@@ -324,6 +338,11 @@ void get_integerv(u32 pname, int* out) {
     out[1] = g_shadow.vp_y;
     out[2] = g_shadow.vp_w;
     out[3] = g_shadow.vp_h;
+  } else if (pname == gl::SCISSOR_BOX) {
+    out[0] = g_shadow.sc_x;
+    out[1] = g_shadow.sc_y;
+    out[2] = g_shadow.sc_w;
+    out[3] = g_shadow.sc_h;
   } else if (pname == gl::FRAMEBUFFER_BINDING) {
     out[0] = (int)bound_framebuffer();
   } else if (pname == gl::UNIFORM_BUFFER_OFFSET_ALIGNMENT) {
@@ -451,6 +470,10 @@ void active_texture(u32 unit_enum) {
 // the draw path cannot detect a re-spec by comparing names. Every mutation bumps this
 // epoch; flush_pending re-derives vtx-format/idx/ubo bindings whenever it changed.
 u64 g_buffer_epoch = 0;
+static bool s_drop_static_indices = false;
+void set_drop_static_indices(bool on) {
+  s_drop_static_indices = on;
+}
 bool buffer_data(u32 target, u64 size, const void* data, u32 usage) {
   if (target != gl::ARRAY_BUFFER && target != gl::ELEMENT_ARRAY_BUFFER &&
       target != gl::UNIFORM_BUFFER) {
@@ -475,7 +498,9 @@ bool buffer_data(u32 target, u64 size, const void* data, u32 usage) {
   // TODO #5: so does a UNIFORM buffer outside a frame -- Merc2 zero-fills its 512 KB bone
   // buffer at init, then always glBufferSubData's the used part before drawing; keeping the
   // zeros would only waste persistent storage.
-  if (!g_in_frame && (!data || uniform)) {
+  const bool unused_indices = s_drop_static_indices && g_in_frame && usage == gl::STATIC_DRAW &&
+                              target == gl::ELEMENT_ARRAY_BUFFER;
+  if (unused_indices || (!g_in_frame && (!data || uniform))) {
     bo->valid = false;
     bo->cpu = nullptr;
     bo->gpu = 0;

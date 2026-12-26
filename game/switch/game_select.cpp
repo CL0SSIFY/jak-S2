@@ -23,7 +23,11 @@
 
 namespace {
 
-const char* const kIds[launcher::kNumGames] = {"jak1", "jak2", "jak3"};
+const char* const kIds[launcher::kNumGames] = {"jak1", "jak2", "jak3", "jakx"};
+// Jak X (AI-assisted) is a separate app with its own engine version (OpenGOAL 0.4.0 level data
+// does not load in this one, and the other way round), so the launcher starts its NRO.
+constexpr int kJakX = 3;
+constexpr const char* kJakXNro = "sdmc:/switch/jakx/gk.nro";
 constexpr const char* kLauncherDir = "sdmc:/switch/opengoal";
 constexpr const char* kLastGamePath = "sdmc:/switch/opengoal/last_game.txt";
 constexpr const char* kCoversDir = "sdmc:/switch/opengoal/covers";
@@ -32,7 +36,10 @@ bool is_installed(const char* id) {
   char path[64];
   std::snprintf(path, sizeof(path), "sdmc:/switch/%s/data/out/%s/obj", id, id);
   struct stat st;
-  return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+  if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    return false;
+  }
+  return std::strcmp(id, kIds[kJakX]) != 0 || (envHasNextLoad() && stat(kJakXNro, &st) == 0);
 }
 
 int read_last_game() {
@@ -354,15 +361,15 @@ void switch_run_game_picker() {
     }
   }
   for (int i = 0; i < launcher::kNumGames; i++) {
-    if (s.installed[i]) {
+    if (s.installed[i] && i != kJakX) {
       load_mods(i);
       s.status[i] = status_of(i);
     }
   }
   const int last = read_last_game();
   s.selected = (last >= 0 && s.installed[last]) ? last : (first >= 0 ? first : 0);
-  lg("launcher start; installed jak1=%d jak2=%d jak3=%d, selected=%d", s.installed[0],
-     s.installed[1], s.installed[2], s.selected);
+  lg("launcher start; installed jak1=%d jak2=%d jak3=%d jakx=%d, selected=%d",
+     s.installed[0], s.installed[1], s.installed[2], s.installed[3], s.selected);
   Framebuffer fb;
   Result rc = framebufferCreate(&fb, nwindowGetDefault(), launcher::kScreenW, launcher::kScreenH,
                                 PIXEL_FORMAT_RGBA_8888, 2);
@@ -403,7 +410,7 @@ void switch_run_game_picker() {
       present(fb);
       continue;
     }
-    if ((down & HidNpadButton_X) && s.installed[s.selected]) {
+    if ((down & HidNpadButton_X) && s.installed[s.selected] && s.selected != kJakX) {
       load_mods(s.selected);  // re-read: cheap, and picks up folders added since boot
       s.status[s.selected] = status_of(s.selected);
       fill_menu(s, s.selected, 0);
@@ -443,6 +450,11 @@ void switch_run_game_picker() {
     present(fb);
     present(fb);
     write_last_game(chosen);
+  }
+  if (chosen == kJakX) {
+    const Result nl = envSetNextLoad(kJakXNro, kJakXNro);
+    lg("next load -> %s rc=0x%x", kJakXNro, (unsigned)nl);
+    chosen = -1;  // leave this app; the loader starts Jak X next
   }
   if (g_log) {
     std::fclose(g_log);

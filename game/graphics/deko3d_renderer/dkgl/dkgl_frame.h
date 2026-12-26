@@ -14,8 +14,11 @@
 // Fallbacks: gk_dkocean_native.txt keeps the native dkocean path; any init failure logs
 // "[dkgl] ..." and leaves active() false (native ocean). No runtime threads.
 
+#include <memory>
+
 #include "common/common_types.h"
 
+struct MovieVideoFrame;
 class TexturePool;
 class TextureAnimator;
 class DmaFollower;
@@ -52,6 +55,11 @@ void capture_frame(const void* chain_data, u32 chain_offset);
 bool capture_begin(const void* chain_data, u32 chain_offset);
 void capture_until(int bucket);
 void capture_end();
+// Jak X full-screen movies (GL OpenGLRenderer::render with a movie_frame): the frame is the
+// movie picture plus its caption chain, no game buckets run.
+bool capture_movie(const std::shared_ptr<const MovieVideoFrame>& frame,
+                   const void* ee_mem,
+                   u32 caption_chain);
 // counts frames captured through begin/until/end (log only)
 void note_interleaved_frame();
 // World-recorder half: 4 = ocean-mid-far, 63 = ocean-near. Returns false if nothing was
@@ -112,5 +120,11 @@ u32 anim_slot_dk_tex(int slot);
 // §7.0 I (AI-assisted): the `max` dkgl buckets with the most capture CPU ms since the last
 // call (bucket ids + summed ms, largest first); resets the sums. Returns how many it wrote.
 int capture_cpu_top(int* bucket, double* ms, int max);
+
+// Jak X (AI-assisted): with `on`, the tfrag / tie / shrub buckets of a one-view frame are left to
+// the native renderers (TFragmentDk, TieDk, ShrubDk). Split screen still draws them here.
+void set_jakx_native_world(bool on);
+// True when the frame just captured left those buckets out.
+bool jakx_native_frame();
 
 }  // namespace dkgl

@@ -17,6 +17,7 @@
 #include "game/kernel/jakx/klisten.h"
 #include "game/kernel/jakx/kmachine.h"
 #include "game/sce/libscf.h"
+#include "game/switch/stall_watch.h"
 
 // KernelDispatch__3ndiPFv_x
 // KernelCheckAndDispatch__3ndiv
@@ -123,6 +124,9 @@ void KernelDispatch(u32 dispatcher_func) {
 
   // run the kernel!
   Timer dispatch_timer;
+#if defined(__SWITCH__)
+  g_switch_ee_stage.enter("game code");
+#endif
   if (MasterUseKernel) {
     call_goal_on_stack(Ptr<Function>(dispatcher_func), goal_stack, s7.offset, g_ee_main_mem);
   } else {
@@ -139,6 +143,9 @@ void KernelDispatch(u32 dispatcher_func) {
     }
   }
 
+#if defined(__SWITCH__)
+  g_switch_ee_stage.enter("between frames");
+#endif
   float time_ms = dispatch_timer.getMs();
   if (time_ms > 50) {
     lg::print("Kernel dispatch time: {:.3f} ms\n", time_ms);
@@ -174,13 +181,12 @@ void KernelShutdown(u32 reason) {
 }
 
 int KernelCheckAndDispatch() {
-  // TODO - jak x
-  /*while (MasterExit == RuntimeExitStatus::RUNNING && !POWERING_OFF_W) {
+  while (MasterExit == RuntimeExitStatus::RUNNING && !POWERING_OFF_W) {
     KernelDispatch(kernel_dispatcher->value());
   }
   if (POWERING_OFF_W) {
     KernelShutdown(3);
-  }*/
+  }
   return (u32)MasterExit;
 }
 

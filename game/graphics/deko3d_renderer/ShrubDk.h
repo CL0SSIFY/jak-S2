@@ -48,6 +48,19 @@ inline constexpr int kJak3Buckets[10] = {
     jak3_lvl(jak3::BucketId::SHRUB_L0_SHRUB, jak3::BucketId::SHRUB_L1_SHRUB, 9),
 };
 inline constexpr int kJak3NumPasses = 10;
+// Jak X (AI-assisted): shrub-l{n}-shrub of the first viewport, 6 background levels.
+constexpr int jakx_lvl(jakx::BucketId a, jakx::BucketId b, int i) {
+  return (int)a + ((int)b - (int)a) * i;
+}
+inline constexpr int kJakXBuckets[6] = {
+    jakx_lvl(jakx::BucketId::SHRUB_L0_SHRUB_VP0, jakx::BucketId::SHRUB_L1_SHRUB_VP0, 0),
+    jakx_lvl(jakx::BucketId::SHRUB_L0_SHRUB_VP0, jakx::BucketId::SHRUB_L1_SHRUB_VP0, 1),
+    jakx_lvl(jakx::BucketId::SHRUB_L0_SHRUB_VP0, jakx::BucketId::SHRUB_L1_SHRUB_VP0, 2),
+    jakx_lvl(jakx::BucketId::SHRUB_L0_SHRUB_VP0, jakx::BucketId::SHRUB_L1_SHRUB_VP0, 3),
+    jakx_lvl(jakx::BucketId::SHRUB_L0_SHRUB_VP0, jakx::BucketId::SHRUB_L1_SHRUB_VP0, 4),
+    jakx_lvl(jakx::BucketId::SHRUB_L0_SHRUB_VP0, jakx::BucketId::SHRUB_L1_SHRUB_VP0, 5),
+};
+inline constexpr int kJakXNumPasses = 6;
 inline constexpr int kMaxPasses = kJak3NumPasses;  // capture arrays sized for any game (10)
 
 // T70: read both shrub buckets (same reads as GL Shrub::render, jak1: no proto-vis mask).
@@ -59,6 +72,11 @@ const TfragPcPortData* captured_pc(int pass);
 // nullptr on the host replay).
 void build_frame(Loader* loader);
 const dktf::FrameDraws& frame_draws();
+// Jak X (AI-assisted): plants fade out like on the PS2, at `scale` times its distance (0 = never:
+// draw every plant up to the horizon, as the PC port does).
+void set_distance_scale(float scale);
+// The PS2 distances of one plant type in game units. false = not in the table: always drawn.
+bool plant_distance(const std::string& proto, float* fade_start, float* gone);
 
 // T72: record frame_draws() with the SHRUB shaders (dk_tfrag_record.cpp, Switch only).
 void record_world(int fb_w, int fb_h);

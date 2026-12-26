@@ -28,10 +28,10 @@ namespace {
 
 constexpr uint32_t kUboSize = 0x100;     // VertParams (176 B) / FragParams (36 B), padded
 constexpr uint32_t kTexImages = 4096;  // FIX 119: matches dkdev kMaxTexImages (store slots)    // dktexgpu descriptor slots
-constexpr uint32_t kFragCache = 16;      // distinct FragParams per frame (dedupe)
+constexpr uint32_t kFragCache = 48;      // distinct FragParams per frame (dedupe)
 
 struct FragKey {
-  float amin, amax;
+  float amin, amax, fade_bias, fade_slope;
   int no_tex;
   uint64_t gpu;
 };
@@ -121,9 +121,10 @@ void record_list(const FrameDraws& f, int fb_w, int fb_h, int k, int range = -1,
   vert_ubo.assign(f.cams.size(), {0, 0});
   FragKey frag[kFragCache];
   uint32_t n_frag = 0;
-  auto frag_ubo = [&](float amin, float amax, bool no_tex) -> uint64_t {
+  auto frag_ubo = [&](float amin, float amax, bool no_tex, const DrawCmd& c) -> uint64_t {
     for (uint32_t i = 0; i < n_frag; i++) {
-      if (frag[i].amin == amin && frag[i].amax == amax && frag[i].no_tex == (int)no_tex) {
+      if (frag[i].amin == amin && frag[i].amax == amax && frag[i].no_tex == (int)no_tex &&
+          frag[i].fade_bias == c.fade_bias && frag[i].fade_slope == c.fade_slope) {
         return frag[i].gpu;
       }
     }
@@ -134,9 +135,11 @@ void record_list(const FrameDraws& f, int fb_w, int fb_h, int k, int range = -1,
     FragParams p;
     math::Vector<uint8_t, 4> fog(f.fog_rgba[0], f.fog_rgba[1], f.fog_rgba[2], f.fog_rgba[3]);
     fill_frag(&p, amin, amax, fog, 1.f, no_tex);  // fog_intensity: SharedRenderState default
+    p.fade_bias = c.fade_bias;
+    p.fade_slope = c.fade_slope;
     memcpy(a.cpu, &p, sizeof(p));
     if (n_frag < kFragCache) {
-      frag[n_frag++] = {amin, amax, (int)no_tex, a.gpu};
+      frag[n_frag++] = {amin, amax, c.fade_bias, c.fade_slope, (int)no_tex, a.gpu};
     }
     return a.gpu;
   };
@@ -190,8 +193,8 @@ void record_list(const FrameDraws& f, int fb_w, int fb_h, int k, int range = -1,
         s_misses[k]++;
         break;
       }
-      const uint64_t fu = pass == 0 ? frag_ubo(c.alpha_min, kAlphaMaxNormal, no_tex)
-                                    : frag_ubo(kAlphaMinAfailSecond, c.aref_second, no_tex);
+      const uint64_t fu = pass == 0 ? frag_ubo(c.alpha_min, kAlphaMaxNormal, no_tex, c)
+                                    : frag_ubo(kAlphaMinAfailSecond, c.aref_second, no_tex, c);
       if (fu == 0) {
         s_ubo_fail[k]++;
         break;

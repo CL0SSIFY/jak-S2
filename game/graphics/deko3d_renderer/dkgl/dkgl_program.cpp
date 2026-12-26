@@ -15,7 +15,7 @@ namespace {
 
 constexpr u32 kMaxShaders = 128;
 constexpr u32 kMaxPrograms = 128;
-constexpr u32 kUniformShadowBytes = 512;  // T111: generic vert+frag = 272 B
+constexpr u32 kUniformShadowBytes = 2560;  // sprite3_3d (Jak X): hud_hvdf_user[75]
 constexpr u32 kMaxUniformLocs = 96;  // Row I: locations = vert.count+frag.count (<=16+16 today)
 constexpr u32 kUniNone = 0xFFFFFFFFu;  // Row I: "no slot for this name in this stage"
 
@@ -97,6 +97,8 @@ void write_uniform(int location, const void* bytes, u32 n) {
   if (loc >= kMaxUniformLocs || loc >= vt.count + ft.count) {
     return;  // beyond the combined location space (same drop as the old scan)
   }
+  const u32 slot_size = loc < vt.count ? vt.slots[loc].size : ft.slots[loc - vt.count].size;
+  n = n < slot_size ? n : slot_size;  // never past the declared array
   if (p->uni_state[loc] == 0) {
     const UniformSlot* hit = loc < vt.count ? &vt.slots[loc] : &ft.slots[loc - vt.count];
     if (!hit->name) {
@@ -286,9 +288,9 @@ void uniform4f(int location, float x, float y, float z, float w) {
   write_uniform(location, v, 16);
 }
 void uniform4fv(int location, int count, const float* v) {
-  // count > 1 would be a vec4 array; no dkgl program declares one -> first element only
+  // vec4 arrays (sprite3_3d) are tightly packed in std140 too; write_uniform clamps to the slot
   if (count >= 1 && v) {
-    write_uniform(location, v, 16);
+    write_uniform(location, v, 16 * (u32)count);
   }
 }
 void uniform1ui(int location, u32 v) {

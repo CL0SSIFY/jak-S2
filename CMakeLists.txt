@@ -43,7 +43,7 @@ endif()
 # fully self-contained (own data/, saves and logs).
 # SWITCH_GAME=all (AI-assisted) builds one launcher NRO that asks which game to play at startup
 # (game/switch/game_select.cpp) and then uses that game's sdmc:/switch/<game>/ install.
-set(SWITCH_GAME "" CACHE STRING "Game the Switch NRO boots (jak1/jak2/jak3/all); empty = legacy jak1 paths")
+set(SWITCH_GAME "" CACHE STRING "Game the Switch NRO boots (jak1/jak2/jak3/jakx/all); empty = legacy jak1 paths")
 if(SWITCH_GAME STREQUAL "all")
     add_compile_definitions(SWITCH_GAME_MULTI=1)
 elseif(SWITCH_GAME)
@@ -332,9 +332,6 @@ build_third_party_lib(fmt fmt)
 # build common library
 add_subdirectory(common)
 
-# build decompiler
-add_subdirectory(decompiler)
-
 # cubeb - audio
 build_third_party_lib(cubeb cubeb)
 
@@ -383,6 +380,8 @@ if(NOT NINTENDO_SWITCH)
     build_third_party_lib(imgui imgui)
 endif()
 
+add_subdirectory(third-party/ffmpeg)
+
 # build the game code in C++
 add_subdirectory(game)
 
@@ -393,6 +392,9 @@ add_subdirectory(goalc)
 if(NOT NINTENDO_SWITCH)
     add_subdirectory(tools)
 endif()
+
+# build decompiler
+add_subdirectory(decompiler)
 
 # build the gtest libraries
 if(WIN32)

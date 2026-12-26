@@ -16,7 +16,7 @@ namespace launcher {
 
 constexpr int kScreenW = 1920;
 constexpr int kScreenH = 1080;
-constexpr int kNumGames = 3;  // jak1, jak2, jak3
+constexpr int kNumGames = 4;  // jak1, jak2, jak3, jakx
 
 // Mods menu (AI-assisted): one per game, opened with X. One mod at a time (row 0 = the
 // unmodded game); texture packs stack, listed highest priority first.

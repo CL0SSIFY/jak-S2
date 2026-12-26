@@ -318,6 +318,13 @@ bool attrib_map(int size, u32 type, bool normalized, bool integer, DkVtxAttribSi
 
 }  // namespace
 
+// Jak X (AI-assisted): the DirectRenderer draw being issued needs none of the UV / fog / decal /
+// no-tcc cases, so the short fragment shader gives the same colour.
+bool g_direct_simple = false;
+void set_direct_simple(bool on) {
+  g_direct_simple = on;
+}
+
 bool g_no_ubo_reuse = false;  // J18 A/B: gk_dkgl_nouboreuse.txt (set in dkgl_frame.cpp)
 
 void reset_emit_cache() {
@@ -458,7 +465,7 @@ void flush_pending(u32 mode, int first, int count, u32 idx_type, u64 idx_off, bo
   // jak2 sky draw cheap (see DirectRenderer.cpp flush_pending). The decision is
   // per-DRAW data (alpha_min/alpha_max change via glUniform between draws of the
   // same GL program), so it must take part in the bind cache below.
-  u32 variant = 0;  // 0 = table shader, 1 = _fast
+  u32 variant = 0;  // 0 = table shader, 1 = _fast, 2 = _simple, 3 = _simple_fast
   if (std::strcmp(table->program_name, "direct_basic_textured") == 0) {
     const u8* shadow = program_uniform_shadow(prog);
     float amin = 0.f, amax = 0.f;
@@ -469,13 +476,16 @@ void flush_pending(u32 mode, int first, int count, u32 idx_type, u64 idx_off, bo
       // color.a*2, so [0,2] is every possible value.
       const bool rejects_nothing = (greater == 0 && amin <= 0.f && amax >= 2.f) ||
                                    (amin <= -1.f && amax >= 3.f);
-      if (rejects_nothing && scissor == 0) {
-        variant = 1;
+      if (scissor == 0) {
+        variant = (rejects_nothing ? 1u : 0u) | (g_direct_simple ? 2u : 0u);
       }
     }
   }
   if (!g_cache.valid || g_cache.program != prog || g_cache.program_variant != variant) {
-    e->bind_shaders(prog, variant ? "direct_basic_textured_fast" : table->program_name);
+    static constexpr const char* kVariants[4] = {
+        nullptr, "direct_basic_textured_fast", "direct_basic_textured_simple",
+        "direct_basic_textured_simple_fast"};
+    e->bind_shaders(prog, variant ? kVariants[variant] : table->program_name);
     g_cache.program = prog;
     g_cache.program_variant = variant;
   }
@@ -549,8 +559,10 @@ void flush_pending(u32 mode, int first, int count, u32 idx_type, u64 idx_off, bo
     srca = DkBlendFactor_One;
     dsta = DkBlendFactor_Zero;
   }
-  const DkBlendOp op_rgb = blend_op_map(sh.blend_eq_rgb, &ok_op);
-  const DkBlendOp op_a = blend_op_map(sh.blend_eq_a, &ok_opa);
+  // FIX 179 (AI-assisted, J18): GL ignores the blend equation while GL_BLEND is off. "Off" is
+  // ONE/ZERO here, so a leftover REVERSE_SUBTRACT gave 0 - src = black (jak3 enemy cars).
+  const DkBlendOp op_rgb = sh.blend ? blend_op_map(sh.blend_eq_rgb, &ok_op) : DkBlendOp_Add;
+  const DkBlendOp op_a = sh.blend ? blend_op_map(sh.blend_eq_a, &ok_opa) : DkBlendOp_Add;
   if (!ok_op || !ok_opa) {
     ++g_bad_blend_factor_count;
   }
@@ -577,6 +589,7 @@ void flush_pending(u32 mode, int first, int count, u32 idx_type, u64 idx_off, bo
     e->set_viewport(vp);
     g_cache.vp = vp;
   }
+  e->set_scissor(sh.scissor_test, sh.sc_x, sh.sc_y, sh.sc_w, sh.sc_h);
 
   // 7. vtx format, from the CURRENT VAO; attribs captured their buffer at
   // glVertexAttribPointer time (T104b). dkgl review: one DkVtxBufferState per DISTINCT

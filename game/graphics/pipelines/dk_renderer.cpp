@@ -65,8 +65,11 @@ void set_int_attrib_draws(bool on);
 #include "game/switch/platform.h"
 #include "game/switch/run_log.h"
 #include "game/switch/sdl3_compat.h"
+#include "game/switch/stall_watch.h"
 #include "game/system/hid/display_manager.h"
 #include "game/system/hid/input_manager.h"
+
+extern double g_switch_frame_free_ms;  // OpenGLRenderer.cpp, read by the Loader (FIX 95/189)
 
 namespace {
 
@@ -111,10 +114,14 @@ struct DkSyncData {
   u64 frame_idx = 0;
   u64 frame_idx_of_input_data = 0;
   bool has_data_to_render = false;
+  bool discard_next_chain = false;  // Jak X, gl_discard_next_chain
   u64 chains_received = 0;
   // T60: the last chain from dk_send_chain. Only valid until has_data_to_render is cleared.
   const void* chain_data = nullptr;
   u32 chain_offset = 0;
+  // Jak X: a full-screen movie picture instead of a chain (gl_send_movie_frame)
+  std::shared_ptr<const MovieVideoFrame> movie_frame;
+  u32 movie_caption_chain = 0;
 };
 std::unique_ptr<DkSyncData> g_dk;
 
@@ -146,6 +153,10 @@ std::atomic<float> s_dk_pmode_alp{1.f};  // GOAL set_pmode_alp (EE thread), read
 // after the dkgl rows A-I passed on HW), so every opt-in pass file counts as present for
 // them and there is no OpenGL opt-out (gfx.cpp). jak3 keeps the per-pass opt-in files
 // until it renders right.
+// FIX 170 (AI-assisted): jak3's base deko3d boot (gk_dk3d + gk_dkload + gk_dktfrag) is now
+// always on too. The public jak3.zip of 2026-11-30 shipped without the three empty flag
+// files, so players silently fell back to the GL path: black (untextured) buildings that a
+// restart sometimes fixed, and fps drops in Haven/Spargus (reporter log: zero [dk] lines).
 bool dk_pass_on(GameVersion version, const char* file) {
 #if defined(__SWITCH2__)
   // Switch 2 (AI-assisted): drako3d is the only renderer, so every game gets every dk pass.
@@ -153,7 +164,13 @@ bool dk_pass_on(GameVersion version, const char* file) {
   (void)file;
   return true;
 #endif
-  if (version == GameVersion::Jak1 || version == GameVersion::Jak2) {
+  if (version == GameVersion::Jak1 || version == GameVersion::Jak2 ||
+      version == GameVersion::JakX) {  // Jak X: OpenGL reaches only ~22 fps on Switch 1
+    return true;
+  }
+  if (version == GameVersion::Jak3 &&
+      (strcmp(file, "gk_dk3d.txt") == 0 || strcmp(file, "gk_dkload.txt") == 0 ||
+       strcmp(file, "gk_dktfrag.txt") == 0)) {
     return true;
   }
   char path[96];
@@ -199,6 +216,10 @@ bool s_dk_jak2_sprite = false;
 bool s_dk_jak3_dkgl = false;
 bool s_dk_jak3_world = false;
 bool s_dk_jak3_sprite = false;
+// Jak X (AI-assisted): dkgl (init_jakx) + the native tfrag/tie/shrub on frames with one view.
+bool s_dk_jakx_dkgl = false;
+bool s_dk_jakx_world = false;
+int s_jakx_native_frames = 0;  // since the last report
 // J4: the gen-2 dkgl path is two games now. These pick the ACTIVE game's flags so the
 // capture / build / report sites below stay game-agnostic; the per-game parts (bucket
 // tables, hfrag) branch on g_game_version inside those blocks.
@@ -206,7 +227,8 @@ bool dk_gen2_dkgl() {
   return s_dk_jak2_dkgl || s_dk_jak3_dkgl;
 }
 bool dk_gen2_world() {
-  return (s_dk_jak2_dkgl && s_dk_jak2_world) || (s_dk_jak3_dkgl && s_dk_jak3_world);
+  return (s_dk_jak2_dkgl && s_dk_jak2_world) || (s_dk_jak3_dkgl && s_dk_jak3_world) ||
+         (s_dk_jakx_dkgl && s_dk_jakx_world);
 }
 bool dk_gen2_sprite() {
   return (s_dk_jak2_dkgl && s_dk_jak2_sprite) || (s_dk_jak3_dkgl && s_dk_jak3_sprite);
@@ -712,33 +734,51 @@ static_assert(kJak3NativeSplits[90].bucket == 558 && kJak3NativeSplits[90].range
 // tfrag/shrub/tie range) and logs the most expensive units every report window. The unit
 // order is fixed per frame, so unit k of the frame read back (N-2) is unit k of this one.
 static bool s_gpu_prof = false;
-static int s_prof_label[dkdev::kGpuProfMax];  // dkgl bucket id, or 10000 + module*100 + range
-static int s_prof_units = 0;
-static double s_prof_ms[dkdev::kGpuProfMax];
+// Jak X (AI-assisted): timing on in every other report window, so its own cost shows.
+static bool s_gpu_prof_alternate = false;
+// Which buckets draw changes from frame to frame, so every command slice keeps its own labels
+// until its timestamps are read back.
+struct ProfFrame {
+  int label[dkdev::kGpuProfMax];  // dkgl bucket id, or 10000 + module*100 + range
+  int units = 0;
+};
+static ProfFrame s_prof_rec[4];  // per command slice
+static ProfFrame s_prof_done;    // the frame gpu_mark_ms() describes now
+constexpr int kProfLabels = 10400;
+constexpr int kProfTexCopies = 9999, kProfFrameEnd = 9998;
+static double s_prof_ms[kProfLabels];
 static int s_prof_frames = 0;
 static int s_prof_over = 0;  // frames whose whole world pass took > 16.7 ms on the GPU
 
+// Recorder start: gpu_mark_ms() now holds this slice's previous frame, so keep its labels.
+static void prof_begin() {
+  ProfFrame& f = s_prof_rec[dkdev::rec_slice() & 3];
+  s_prof_done = f;
+  f.units = 0;
+}
+
 static void prof_unit(int& k, int label) {
   if (s_gpu_prof && k < dkdev::kGpuProfMax - 1) {
-    s_prof_label[k] = label;
+    s_prof_rec[dkdev::rec_slice() & 3].label[k] = label;
     dkdev::gpu_mark(dkdev::kGpuProfBase + k);
     k++;
   }
 }
 
 static void prof_accumulate() {
-  if (!s_gpu_prof || s_prof_units == 0) {
+  const ProfFrame& f = s_prof_done;
+  if (f.units == 0) {
     return;
   }
   const double end = dkdev::gpu_mark_ms(dkdev::kGpuMarks - 1);
   if (end < 0) {
     return;
   }
-  for (int k = 0; k < s_prof_units; k++) {
+  for (int k = 0; k < f.units; k++) {
     const double a = dkdev::gpu_mark_ms(dkdev::kGpuProfBase + k);
     const double b = dkdev::gpu_mark_ms(dkdev::kGpuProfBase + k + 1);
-    if (a >= 0 && b >= a) {
-      s_prof_ms[k] += b - a;
+    if (a >= 0 && b >= a && f.label[k] >= 0 && f.label[k] < kProfLabels) {
+      s_prof_ms[f.label[k]] += b - a;
     }
   }
   s_prof_frames++;
@@ -746,37 +786,42 @@ static void prof_accumulate() {
 }
 
 static void prof_report() {
-  if (!s_gpu_prof || s_prof_frames == 0) {
-    return;
-  }
-  int order[dkdev::kGpuProfMax];
-  for (int k = 0; k < s_prof_units; k++) {
-    order[k] = k;
-  }
-  const int top = std::min(12, s_prof_units);
-  std::partial_sort(order, order + top, order + s_prof_units,
-                    [](int x, int y) { return s_prof_ms[x] > s_prof_ms[y]; });
-  char line[512];
-  int pos = snprintf(line, sizeof(line), "[dk] gpu top ms/frame (%d frames, %d over 16.7) |",
-                     s_prof_frames, s_prof_over);
-  static const char* kMod[4] = {"tf", "sh", "tie", "hf"};  // J4: module 3 = hfrag
-  for (int i = 0; i < top && pos < (int)sizeof(line) - 24; i++) {
-    const int k = order[i];
-    const int l = s_prof_label[k];
-    const double ms = s_prof_ms[k] / s_prof_frames;
-    if (l >= 10000) {
-      pos += snprintf(line + pos, sizeof(line) - pos, " %s%d %.2f", kMod[((l - 10000) / 100) % 4],
-                      (l - 10000) % 100, ms);
-    } else {
-      pos += snprintf(line + pos, sizeof(line) - pos, " b%d %.2f", l, ms);
+  if (s_prof_frames > 0) {
+    static int order[kProfLabels];
+    int n = 0;
+    double all = 0;
+    for (int l = 0; l < kProfLabels; l++) {
+      if (s_prof_ms[l] > 0) {
+        order[n++] = l;
+        all += s_prof_ms[l];
+      }
     }
+    const int top = std::min(s_gpu_prof_alternate ? 28 : 12, n);
+    std::partial_sort(order, order + top, order + n,
+                      [](int x, int y) { return s_prof_ms[x] > s_prof_ms[y]; });
+    char line[1024];
+    int pos = snprintf(line, sizeof(line),
+                       "[dk] gpu top ms/frame (%d frames, %d over 16.7, %d parts, sum %.2f) |",
+                       s_prof_frames, s_prof_over, n, all / s_prof_frames);
+    static const char* kMod[4] = {"tf", "sh", "tie", "hf"};  // J4: module 3 = hfrag
+    for (int i = 0; i < top && pos < (int)sizeof(line) - 24; i++) {
+      const int l = order[i];
+      const double ms = s_prof_ms[l] / s_prof_frames;
+      if (l >= 10000) {
+        pos += snprintf(line + pos, sizeof(line) - pos, " %s%d %.2f",
+                        kMod[((l - 10000) / 100) % 4], (l - 10000) % 100, ms);
+      } else {
+        pos += snprintf(line + pos, sizeof(line) - pos, " b%d %.2f", l, ms);
+      }
+    }
+    switch_run_logf("%s", line);
+    std::fill(std::begin(s_prof_ms), std::end(s_prof_ms), 0.0);
+    s_prof_frames = 0;
+    s_prof_over = 0;
   }
-  switch_run_logf("%s", line);
-  for (double& m : s_prof_ms) {
-    m = 0;
+  if (s_gpu_prof_alternate) {
+    s_gpu_prof = !s_gpu_prof;
   }
-  s_prof_frames = 0;
-  s_prof_over = 0;
 }
 
 // §7.2 phase 1 (AI-assisted) / J4 (jak3): the gen-2 world record -- every dkgl bucket in
@@ -796,9 +841,10 @@ void record_gen2_dkgl(const Gen2NativeSplit* splits,
   // record_tfrag_and_shrub does. Without it begin_deferred_frame() pushed them with a blocking
   // submit every frame (3-5 ms of CPU wait on jak2).
   int unit = 0;
+  prof_begin();
   // perf (AI-assisted): own profiler unit "b9999" for these copies, so their GPU time is not
   // billed to the first bucket (sky b5 showed a constant ~3 ms).
-  prof_unit(unit, 9999);
+  prof_unit(unit, kProfTexCopies);
   dktexgpu::record_deferred_updates();
   dkgl::set_frame_size(fb_w, fb_h);
   int next_split = 0;
@@ -842,19 +888,23 @@ void record_gen2_dkgl(const Gen2NativeSplit* splits,
       record_sprite();
     }
     flush_natives(b);
+    const int unit_before = unit;
     prof_unit(unit, b);
-    dkgl::record_bucket(b);
+    if (!dkgl::record_bucket(b)) {
+      unit = unit_before;  // drew nothing: the next part takes over this mark
+    }
   }
   if (!sprite_done) {
     record_sprite();
   }
   flush_natives(1 << 30);  // leftovers (none expected: all splits sit below screen-filter)
+  prof_unit(unit, kProfFrameEnd);
+  dkgl::record_copy_back();  // FIX 138: GL blit_display/do_copy_back runs after every bucket
+  dkgl::record_blackout();
   if (s_gpu_prof && unit > 0) {
     dkdev::gpu_mark(dkdev::kGpuProfBase + unit);  // end of the last unit
   }
-  s_prof_units = unit;
-  dkgl::record_copy_back();  // FIX 138: GL blit_display/do_copy_back runs after every bucket
-  dkgl::record_blackout();
+  s_prof_rec[dkdev::rec_slice() & 3].units = unit;
   dkgl::record_frame_fence();  // J7: the frame's single slot-fence signal
 }
 
@@ -871,8 +921,106 @@ void record_jak3_dkgl(int fb_w, int fb_h) {
                    s_dk_jak3_sprite, dksprite::kJak3SpriteBucket, fb_w, fb_h);
 }
 
+// Jak X (AI-assisted): jak3's split without hfrag, 6 levels, first-viewport ids (split screen is
+// drawn by dkgl). tfrag ranges 0..5 normal + 6..11 trans, shrub 0..5, tie 6n + category.
+constexpr int jakx_split_lvl(jakx::BucketId a, jakx::BucketId b, int i) {
+  return (int)a + ((int)b - (int)a) * i;
+}
+constexpr int kJakXSplitCount = 6 * 9;
+constexpr std::array<Gen2NativeSplit, kJakXSplitCount> build_jakx_splits() {
+  using B = jakx::BucketId;
+  std::array<Gen2NativeSplit, kJakXSplitCount> t{};
+  int k = 0;
+  auto put = [&t, &k](int bucket, int module, int range) {
+    t[k++] = {bucket, (uint8_t)module, (uint8_t)range};
+  };
+  for (int n = 0; n < 6; n++) {
+    put(jakx_split_lvl(B::TFRAG_L0_TFRAG_VP0, B::TFRAG_L1_TFRAG_VP0, n), 0, n);
+    put(jakx_split_lvl(B::TIE_L0_TFRAG_VP0, B::TIE_L1_TFRAG_VP0, n), 2, 6 * n + 0);
+    put(jakx_split_lvl(B::ETIE_L0_TFRAG_VP0, B::ETIE_L1_TFRAG_VP0, n), 2, 6 * n + 1);
+  }
+  for (int n = 0; n < 6; n++) {
+    put(jakx_split_lvl(B::SHRUB_L0_SHRUB_VP0, B::SHRUB_L1_SHRUB_VP0, n), 1, n);
+  }
+  for (int n = 0; n < 6; n++) {
+    put(jakx_split_lvl(B::TFRAG_L0_ALPHA_VP0, B::TFRAG_L1_ALPHA_VP0, n), 0, 6 + n);
+    put(jakx_split_lvl(B::TIE_L0_ALPHA_VP0, B::TIE_L1_ALPHA_VP0, n), 2, 6 * n + 2);
+    put(jakx_split_lvl(B::ETIE_L0_ALPHA_VP0, B::ETIE_L1_ALPHA_VP0, n), 2, 6 * n + 3);
+  }
+  for (int n = 0; n < 6; n++) {
+    put(jakx_split_lvl(B::TIE_L0_WATER_VP0, B::TIE_L1_WATER_VP0, n), 2, 6 * n + 4);
+    put(jakx_split_lvl(B::ETIE_L0_WATER_VP0, B::ETIE_L1_WATER_VP0, n), 2, 6 * n + 5);
+  }
+  return t;
+}
+constexpr std::array<Gen2NativeSplit, kJakXSplitCount> kJakXNativeSplits = build_jakx_splits();
+constexpr bool jakx_splits_sorted() {
+  for (int i = 1; i < kJakXSplitCount; i++) {
+    if (kJakXNativeSplits[i].bucket <= kJakXNativeSplits[i - 1].bucket) {
+      return false;
+    }
+  }
+  return true;
+}
+static_assert(jakx_splits_sorted(), "the recorder walks the splits in bucket order");
+
+// Jak X (AI-assisted): every bucket in GL order, then the end-of-frame effects.
+void record_jakx_dkgl(int fb_w, int fb_h) {
+  record_gen2_dkgl(kJakXNativeSplits.data(), kJakXSplitCount, s_dk_jakx_world, false, 0, fb_w,
+                   fb_h);
+}
+
 bool dktfrag_present() {
   return dk_pass_on(g_game_version, "gk_dktfrag.txt");
+}
+
+// FIX 177 (AI-assisted): heavy particle frames (explosions, the jak1 scarecrow smash) drawn in a
+// low-res layer: 360p in handheld, 540p docked. jak3 and jak1 (FIX 178).
+// gk_dk_fullsprite.txt = off. gk_dk_spriteres.txt = use the layer on every frame with
+// particles; it may hold another height (180-1000) for HW A/B without a rebuild.
+static void setup_lowres_particles() {
+  const char* game = game_version_names[g_game_version];
+  char path[96];
+  snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_dk_fullsprite.txt", game);
+  auto lowres =
+      access(path, F_OK) == 0 ? dksprite::LowresMode::Off : dksprite::LowresMode::Auto;
+  snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_dk_spriteres.txt", game);
+  if (FILE* f = lowres == dksprite::LowresMode::Off ? nullptr : fopen(path, "r")) {
+    lowres = dksprite::LowresMode::Always;
+    int v = 0;
+    if (fscanf(f, "%d", &v) == 1 && v >= 180 && v <= 1000) {
+      dksprite::set_lowres_height(v);
+    }
+    fclose(f);
+  }
+  dksprite::set_lowres(lowres);
+  // FIX 180 (AI-assisted): dense smoke (boost clouds, explosions) was the last thing blowing the
+  // NX1's GPU budget. Drop the particle layer to its 180p "extreme" size sooner: enter above 10
+  // screens of overdraw (was 20), stay until 6 (was 12). gk_dk_smokecap.txt may carry a custom
+  // enter value (4-40, hold = 60%); gk_dk_smokesoft.txt restores the old 20/12 for A/B.
+  float ex_on = 10.f, ex_hold = 6.f;
+  snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_dk_smokesoft.txt", game);
+  if (access(path, F_OK) == 0) {
+    ex_on = 20.f;
+    ex_hold = 12.f;
+  } else {
+    snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_dk_smokecap.txt", game);
+    if (FILE* f = fopen(path, "r")) {
+      int v = 0;
+      if (fscanf(f, "%d", &v) == 1 && v >= 4 && v <= 40) {
+        ex_on = (float)v;
+        ex_hold = (float)v * 0.6f;
+      }
+      fclose(f);
+    }
+  }
+  dksprite::set_lowres_extreme(ex_on, ex_hold);
+  switch_run_logf("[dk] %s extreme-smoke threshold enter %.0f stay %.0f", game, ex_on, ex_hold);
+  switch_run_logf("[dk] %s low-res particles %s (handheld %dp, docked %dp)", game,
+                  lowres == dksprite::LowresMode::Off      ? "OFF (gk_dk_fullsprite.txt)"
+                  : lowres == dksprite::LowresMode::Always ? "ALWAYS (gk_dk_spriteres.txt)"
+                                                           : "AUTO",
+                  dksprite::lowres_height(720), dksprite::lowres_height(1080));
 }
 
 void dk_loader_start() {
@@ -906,7 +1054,7 @@ void dk_loader_start() {
   const auto fr3 =
       file_util::get_jak_project_dir() / "out" / game_version_names[g_game_version] / "fr3";
   switch_run_logf("[dk] dk-loader step 2/3: Loader(%s)", fr3.string().c_str());
-  s_dk_loader = std::make_unique<Loader>(fr3, kDkFr3LevelCount[(int)g_game_version],
+  s_dk_loader = std::make_unique<Loader>(fr3, kDkFr3LevelCount[(int)g_game_version - 1],
                                          g_game_version);
   switch_run_logf("[dk] dk-loader step 3/3: load_common GAME.fr3");
   dkgl::set_common_level(&s_dk_loader->load_common(*s_dk_tex_pool, "GAME"));
@@ -961,6 +1109,9 @@ void dk_loader_start() {
       dksprite::set_near_fade(sprite_fade ? 1.0f : 0.f);
       switch_run_logf("[dk] sprite near fade %s",
                       sprite_fade ? "ON" : "OFF (gk_dk_nospritefade.txt)");
+      if (s_dk_sprite) {
+        setup_lowres_particles();  // FIX 178: scarecrow smash
+      }
       snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_nodirect.txt",
                game_version_names[g_game_version]);
       s_dk_direct = s_dk_sprite && g_game_version == GameVersion::Jak1 && access(path, F_OK) != 0;
@@ -1084,9 +1235,25 @@ void dk_loader_start() {
         snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_dk_nospritefade.txt",
                  game_version_names[g_game_version]);
         const bool sprite_fade = access(path, F_OK) != 0;
-        dksprite::set_near_fade(sprite_fade ? 1.0f : 0.f);
-        switch_run_logf("[dk] jak3 sprite near fade %s",
-                        sprite_fade ? "ON" : "OFF (gk_dk_nospritefade.txt)");
+        // FIX 171 (AI-assisted): b570 was still 1.2-3.7 ms/frame with the full-screen (1.0)
+        // threshold. 0.6 fades a sprite from ~21% of the screen and drops it at 60%: the big
+        // near-camera dust/smoke quads that cost the most fill. gk_dk_spritefade.txt may hold
+        // another end value (0.1-1.0) for HW A/B without a rebuild.
+        float fade_end = 0.6f;
+        snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_dk_spritefade.txt",
+                 game_version_names[g_game_version]);
+        if (FILE* f = fopen(path, "r")) {
+          float v = 0.f;
+          if (fscanf(f, "%f", &v) == 1 && v >= 0.1f && v <= 1.0f) {
+            fade_end = v;
+          }
+          fclose(f);
+        }
+        dksprite::set_near_fade(sprite_fade ? fade_end : 0.f);
+        switch_run_logf("[dk] jak3 sprite near fade %s (end %.2f)",
+                        sprite_fade ? "ON" : "OFF (gk_dk_nospritefade.txt)",
+                        sprite_fade ? fade_end : 0.f);
+        setup_lowres_particles();  // FIX 177
       }
       dkdev::set_world_recorder(record_jak3_dkgl);
       switch_run_logf("[dk] jak3 dkgl world ON (%d buckets, native world %s, gpu profiler %s, "
@@ -1096,6 +1263,40 @@ void dk_loader_start() {
                       s_gpu_prof ? "ON" : "off",
                       s_dk_jak3_sprite ? "ON" : "OFF (gk_nosprite.txt)");
     }
+  } else if (g_game_version == GameVersion::JakX) {
+    s_dk_jakx_dkgl = dkgl::init(s_dk_tex_pool.get(), s_dk_loader.get());
+    if (s_dk_jakx_dkgl) {
+      dktf::set_game(g_game_version);
+      dktie::set_game(g_game_version);
+      dkshrub::set_game(g_game_version);
+      s_dk_jakx_world = access("sdmc:/switch/jakx/gk_dkgl_noworld.txt", F_OK) != 0;
+      dkgl::set_jakx_native_world(s_dk_jakx_world);
+      s_gpu_prof = s_gpu_prof_alternate =
+          access("sdmc:/switch/jakx/gk_nogpuprof.txt", F_OK) != 0;
+      setup_lowres_particles();
+      {
+        // plant distance in percent of the PS2's (0 = every plant up to the horizon)
+#if defined(__SWITCH2__)
+        int percent = 150;
+#else
+        int percent = 100;  // Switch 1: as far as on the PS2 (1.8 GPU ms on the cliffs with 150)
+#endif
+        if (FILE* f = fopen("sdmc:/switch/jakx/gk_dk_plantdist.txt", "r")) {
+          int v = 0;
+          if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 2000) {
+            percent = v;
+          }
+          fclose(f);
+        }
+        dkshrub::set_distance_scale(percent / 100.f);
+        switch_run_logf("[dk] jakx plant distance %d%% of the PS2's", percent);
+      }
+      dkdev::set_world_recorder(record_jakx_dkgl);
+    }
+    switch_run_logf("[dk] jakx dkgl world %s, native tfrag/tie/shrub %s, gpu profiler %s",
+                    s_dk_jakx_dkgl ? "ON" : "FAILED to start",
+                    s_dk_jakx_world ? "ON" : "OFF (gk_dkgl_noworld.txt)",
+                    s_gpu_prof ? "every other window" : "off (gk_nogpuprof.txt)");
   }
 }
 
@@ -1109,6 +1310,8 @@ void dk_exit() {
   s_dk_jak3_dkgl = false;
   s_dk_jak3_world = false;
   s_dk_jak3_sprite = false;
+  s_dk_jakx_dkgl = false;
+  s_dk_jakx_world = false;
   s_dk_shrub = false;
   s_dk_tie = false;
   s_dk_hfrag = false;
@@ -1197,7 +1400,10 @@ class DkDisplay : public GfxDisplay {
   // AI-assisted (2026-12-04): input pump. Called right before the game thread is woken: the
   // render thread spends most of each frame blocked in the present, so polling at the top of
   // the loop left the game reading input ~1 frame old (measured on hardware).
+  u64 m_last_end = 0;  // end of the last frame, for the freeze log
   void poll_input() {
+    // The step names end up in the [stall] lines: a 3.1 s freeze was somewhere in here (AI-assisted).
+    g_switch_render_stage.enter("input: keyboard and mouse");
     m_input_manager->poll_keyboard_data();
     m_input_manager->poll_mouse_data();
     m_input_manager->finish_polling();
@@ -1246,11 +1452,22 @@ void process_switch_grab_combo(SDL_GamepadButton button, bool down) {
 }  // namespace
 
 void DkDisplay::process_events() {
+  const u64 t_applet = dk_tick();
   if (!switch_platform::applet_pump()) {  // FIX 7p: acknowledge applet messages every frame
     m_should_quit = true;
   }
+  const u64 t_poll = dk_tick();
+  double handle_ms = 0, worst_ms = 0;
+  u32 worst_type = 0, n_events = 0;
   SDL_Event evt;
-  while (SDL_PollEvent(&evt) != 0) {
+  for (;;) {
+    g_switch_render_stage.enter("input: SDL controller polling");
+    if (!SDL_PollEvent(&evt)) {
+      break;
+    }
+    g_switch_render_stage.enter("input: handling an event");
+    const u64 t_event = dk_tick();
+    n_events++;
     if (evt.type == SDL_EVENT_QUIT) {
       switch_run_logf("[dk] SDL_EVENT_QUIT received");
       m_should_quit = true;
@@ -1263,8 +1480,24 @@ void DkDisplay::process_events() {
     }
     m_display_manager->process_sdl_event(evt);
     m_input_manager->process_sdl_event(evt);
+    const double ms = dk_ms(t_event, dk_tick());
+    handle_ms += ms;
+    if (ms > worst_ms) {
+      worst_ms = ms;
+      worst_type = evt.type;
+    }
   }
+  const u64 t_mode = dk_tick();
+  g_switch_render_stage.enter("input: dock state");
   const int mode = dkdev::operation_mode();
+  const u64 t_end = dk_tick();
+  if (dk_ms(t_applet, t_end) > 100.0) {
+    switch_run_logf(
+        "[stall] input step %.0f ms: system messages %.0f, SDL polling %.0f, handling %u events %.0f "
+        "(slowest: type 0x%x, %.0f), dock state %.0f",
+        dk_ms(t_applet, t_end), dk_ms(t_applet, t_poll), dk_ms(t_poll, t_mode) - handle_ms,
+        n_events, handle_ms, worst_type, worst_ms, dk_ms(t_mode, t_end));
+  }
   if (mode != m_op_mode) {
     switch_run_logf("[dk] operation mode: %s (live resize %s)", mode ? "docked" : "handheld",
                     s_live_resize ? "on" : "off: swapchain stays at its boot size");
@@ -1305,6 +1538,8 @@ void DkDisplay::render() {
   }
   // Controller + SDL events are pumped at the END of the loop (poll_input, below), right
   // before the game is woken, so its next frame reads the newest buttons.
+  const u64 t_begin = dk_tick();
+  g_switch_render_stage.enter("window events");
   m_display_manager->process_ee_events();
   m_input_manager->process_ee_events();
   m_display_manager->set_game_size(Gfx::g_global_settings.lbox_w, Gfx::g_global_settings.lbox_h);
@@ -1375,6 +1610,7 @@ void DkDisplay::render() {
   // draw it yet.
   bool got_chain = false;
   const u64 t_chain0 = dk_tick();
+  g_switch_render_stage.enter("waiting for the game");
   {
     std::unique_lock<std::mutex> lock(g_dk->dma_mutex);
     got_chain = g_dk->dma_cv.wait_for(lock, std::chrono::milliseconds(40),
@@ -1386,6 +1622,7 @@ void DkDisplay::render() {
                     m_splash_shown.getSeconds());
   }
   const u64 t_cap0 = dk_tick();
+  g_switch_render_stage.enter("capture");
   if (got_chain) {
     {
       std::unique_lock<std::mutex> lock(g_dk->sync_mutex);
@@ -1393,7 +1630,7 @@ void DkDisplay::render() {
     }
     std::unique_lock<std::mutex> lock(g_dk->dma_mutex);
     CapLap lap_drain(kCapDrain);
-    if (dk_gen2_world()) {
+    if (dk_gen2_world() || s_dk_jakx_dkgl) {
       // AI-assisted: new deferred-copy staging slot BEFORE the capture stages this frame's
       // texture-anim / sky copies (they used to be flushed with a blocking submit when the
       // build called begin_deferred_frame later: 3-5 ms/frame). World recorder records them.
@@ -1473,6 +1710,27 @@ void DkDisplay::render() {
                              [](uint32_t tbp) { return dk_direct_lookup(tbp, false); });
       }
     }
+    if (s_dk_jakx_dkgl) {
+      // the GL TextureUploadHandlers replay the uploads themselves, in bucket order
+      CapLap lap(kCapDkgl);
+      bool native_world = false;
+      if (g_dk->movie_frame) {
+        dkgl::capture_movie(g_dk->movie_frame, g_ee_main_mem, g_dk->movie_caption_chain);
+        g_dk->movie_frame = nullptr;
+      } else {
+        dkgl::capture_frame(g_dk->chain_data, g_dk->chain_offset);
+        native_world = s_dk_jakx_world && dkgl::jakx_native_frame();
+      }
+      if (s_dk_jakx_world) {
+        // a null chain empties the lists: movie and split-screen frames have no native draws
+        const void* chain = native_world ? g_dk->chain_data : nullptr;
+        CapLap lap_world(kCapWorld);
+        dktf::capture_chain(chain, g_dk->chain_offset);
+        dktie::capture_chain(chain, g_dk->chain_offset);
+        dkshrub::capture_chain(chain, g_dk->chain_offset);
+        s_jakx_native_frames += native_world ? 1 : 0;
+      }
+    }
     if (dk_gen2_dkgl()) {
       // §7.2 phase 1 (AI-assisted) / J4 (jak3): the natives read their buckets before the
       // ack (same rule as the jak1 path above; tfrag first -- it captures the fog from the
@@ -1516,6 +1774,7 @@ void DkDisplay::render() {
     g_dk->dma_cv.notify_all();
   }
   const u64 t_cap1 = dk_tick();
+  g_switch_render_stage.enter("display settings and focus");
 
   // swap interval from the target framerate (FIX 10 semantics: 30 fps = interval 2)
   unsigned want = Gfx::g_global_settings.vsync ? 1 : 0;
@@ -1566,6 +1825,8 @@ void DkDisplay::render() {
   // created in dk_loader_start() before the render loop begins (it is
   // derefered by the loader update right below).
   s_dk_tex_pool->tick_frame();
+  const u64 t_load0 = dk_tick();
+  g_switch_render_stage.enter("level loader");
   if (s_dk_loader) {
     // T49: render thread, before present. Same as OpenGLRenderer's loader step: a bigger
     // budget while the screen is black, and when the game fades back in, finish every
@@ -1584,6 +1845,7 @@ void DkDisplay::render() {
     m_last_pmode_alp = alp;
   }
   const u64 t_build0 = dk_tick();
+  g_switch_render_stage.enter("scenery build");
   if (s_dk_tfrag && got_chain && focused) {
     // T60: before present_frame -- palette uploads reuse the frame cmd buffer. Only when
     // a present follows (the index ring relies on one present per build).
@@ -1656,6 +1918,7 @@ void DkDisplay::render() {
     dksprite::build_frame();  // §7.2 particles: own vertex/index ring
   }
   const u64 t_build1 = dk_tick();
+  g_switch_render_stage.enter("record and present");
   dkdev::FrameTiming ft{};
   if (focused) {
     dkdev::set_pcrtc(Gfx::g_global_settings.brightness_contrast_color,
@@ -1667,6 +1930,8 @@ void DkDisplay::render() {
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
   }
 
+  const u64 t_input0 = dk_tick();
+  g_switch_render_stage.enter("input and system events");
   poll_input();  // newest buttons for the frame the game is about to compute
 
   // FIX 19: frame_idx must advance every iteration -- it is the engine's liveness signal.
@@ -1675,6 +1940,19 @@ void DkDisplay::render() {
     g_dk->frame_idx++;
     g_dk->sync_cv.notify_all();
   }
+  const u64 t_end = dk_tick();
+  if (dk_ms(t_begin, t_end) > 250.0 || dk_ms(m_last_end ? m_last_end : t_begin, t_begin) > 250.0) {
+    switch_run_logf("[stall] frame %.0f ms | before it %.0f (report, window loop) events %.0f "
+                    "waiting for game %.0f capture %.0f display/focus %.0f loader %.0f build %.0f "
+                    "present %.0f (gpu %.0f screen %.0f record %.0f submit %.0f) input %.0f",
+                    dk_ms(t_begin, t_end), dk_ms(m_last_end ? m_last_end : t_begin, t_begin),
+                    dk_ms(t_begin, t_chain0), dk_ms(t_chain0, t_cap0), dk_ms(t_cap0, t_cap1),
+                    dk_ms(t_cap1, t_load0), dk_ms(t_load0, t_build0), dk_ms(t_build0, t_build1),
+                    dk_ms(t_build1, t_input0), ft.fence_ms, ft.acquire_ms, ft.record_ms,
+                    ft.submit_ms, dk_ms(t_input0, t_end));
+  }
+  m_last_end = t_end;
+  g_switch_render_stage.enter("report");
 
   // [dk] telemetry (plan P1.5): every 2 s with R3+Minus diag on, else every 10 s, since
   // each SD line costs ~6 ms (FIX 40). A non-presenting (out-of-focus) frame contributes
@@ -1692,6 +1970,12 @@ void DkDisplay::render() {
     m_st.max_total = std::max(m_st.max_total, total);
     const double c_wait = dk_ms(t_chain0, t_cap0), c_cap = dk_ms(t_cap0, t_cap1),
                  c_load = dk_ms(t_cap1, t_build0), c_build = dk_ms(t_build0, t_build1);
+    // FIX 189 (AI-assisted): FIX 95's "spare time" was only published by the GL renderer, so on this
+    // path it stayed at -1 and loading always took its full 7-8 ms. The waits for the GPU and for
+    // the screen are the render thread's idle time. jak1 only: jak3's desert loads need the speed.
+    if (g_game_version == GameVersion::Jak1) {
+      g_switch_frame_free_ms = c_load + ft.fence_ms + ft.acquire_ms;
+    }
     m_st.chain_wait += c_wait;
     m_st.capture += c_cap;
     m_st.loader += c_load;
@@ -1770,7 +2054,10 @@ void DkDisplay::render() {
                       (unsigned long long)dktexgpu::deferred_sync_fallbacks());
       s_tod_last = tod_now;
       prof_report();
-      if (dk_gen2_dkgl()) {
+      const dkdev::UploadStats up = dkdev::take_upload_stats();
+      switch_run_logf("[dk] uploads %d | cpu waits %d, %.1f ms total, max %.1f ms", up.uploads,
+                      up.waits, up.wait_ms, up.max_wait_ms);  // FIX 186
+      if (dk_gen2_dkgl() || s_dk_jakx_dkgl) {
         // §7.0 I (AI-assisted): the capture split. drain = from the dma lock to the world
         // reads (tex ops), walk = the tex-bucket walk itself (nested parts subtracted).
         double c[kCapCount];
@@ -1781,6 +2068,9 @@ void DkDisplay::render() {
         c[kCapWalk] = std::max(0.0, c[kCapWalk] - c[kCapUpload] - c[kCapDkgl] -
                                         c[kCapTexAnim] - c[kCapGlow] - c[kCapDistort] -
                                         c[kCapEnd]);
+        if (s_dk_jakx_dkgl) {
+          c[kCapDkgl] = std::max(0.0, c[kCapDkgl] - c[kCapWorld]);  // nested there on Jak X
+        }
         c[kCapDrain] = std::max(0.0, c[kCapDrain] - c[kCapWorld] - c[kCapWalk] -
                                          c[kCapUpload] - c[kCapDkgl] - c[kCapTexAnim] -
                                          c[kCapGlow] - c[kCapDistort] - c[kCapEnd]);
@@ -1797,6 +2087,14 @@ void DkDisplay::render() {
           cn += snprintf(cl + cn, sizeof(cl) - cn, " b%d %.2f", tb[i], tm[i] / n);
         }
         switch_run_logf("%s", cl);
+      }
+      if (s_dk_jakx_dkgl) {
+        // what the game thread really computes: the frame minus its two waits for this thread
+        const double ee_wait = g_switch_ee_wait_us.exchange(0) / 1000.0 / n;
+        switch_run_logf("[dk] game thread ms/frame | working %.2f waiting %.2f | native world on "
+                        "%d of %d frames",
+                        m_st.total / n - ee_wait, ee_wait, s_jakx_native_frames, m_st.frames);
+        s_jakx_native_frames = 0;
       }
       if (s_dk_ocean) {
         // T95: ocean pass counters for this window.
@@ -1933,10 +2231,21 @@ std::shared_ptr<GfxDisplay> dk_make_display(int /*width*/,
   return display;
 }
 
+// The game thread's two waits for this renderer: named for the freeze log, timed for the report.
+struct EeWait {
+  u64 t0 = dk_tick();
+  explicit EeWait(const char* what) { g_switch_ee_stage.enter(what); }
+  ~EeWait() {
+    g_switch_ee_wait_us.fetch_add((long long)(dk_ms(t0, dk_tick()) * 1000.0));
+    g_switch_ee_stage.enter("game code");
+  }
+};
+
 u32 dk_vsync() {
   if (!g_dk) {
     return 0;
   }
+  EeWait wait("waiting for the screen");
   std::unique_lock<std::mutex> lock(g_dk->sync_mutex);
   const auto init_frame = g_dk->frame_idx_of_input_data;
   g_dk->sync_cv.wait(lock, [=] {
@@ -1949,6 +2258,7 @@ u32 dk_sync_path() {
   if (!g_dk) {
     return 0;
   }
+  EeWait wait("waiting for capture");
   // FIX 11: wait on dma_cv under dma_mutex (the predicate's own mutex).
   std::unique_lock<std::mutex> lock(g_dk->dma_mutex);
   if (!g_dk->has_data_to_render) {
@@ -1967,6 +2277,10 @@ void dk_send_chain(const void* data, u32 offset) {
   std::unique_lock<std::mutex> lock(g_dk->dma_mutex);
   if (g_dk->has_data_to_render) {
     lg::error("Gfx::send_chain called when the deko3d renderer has pending data");
+    return;
+  }
+  if (g_dk->discard_next_chain) {
+    g_dk->discard_next_chain = false;
     return;
   }
   // Phase 1: chains are acknowledged, not rendered. T60: the pointer is kept for the
@@ -2055,6 +2369,25 @@ void dk_set_pmode_alp(float val) {
   dkgl::set_pmode_alp(val);
 }
 
+// Jak X full-screen movies, same handshake as gl_send_movie_frame.
+void dk_send_movie_frame(std::shared_ptr<const MovieVideoFrame> frame, u32 caption_chain) {
+  if (!g_dk) {
+    return;
+  }
+  dk_sync_path();
+  std::unique_lock<std::mutex> lock(g_dk->dma_mutex);
+  g_dk->movie_frame = std::move(frame);
+  g_dk->movie_caption_chain = caption_chain;
+  g_dk->has_data_to_render = true;
+  g_dk->dma_cv.notify_all();
+}
+void dk_discard_next_chain() {
+  if (g_dk) {
+    std::unique_lock<std::mutex> lock(g_dk->dma_mutex);
+    g_dk->discard_next_chain = true;
+  }
+}
+
 }  // namespace
 
 namespace dk_renderer {
@@ -2064,6 +2397,10 @@ bool kill_switch_present(GameVersion version) {
   return dk_pass_on(version, "gk_dk3d.txt");
 }
 }  // namespace dk_renderer
+
+void switch_stall_log(const char* line) {
+  switch_run_logf("%s", line);
+}
 
 const GfxRendererModule gRendererDeko3D = {
     dk_init,                 // init
@@ -2080,6 +2417,8 @@ const GfxRendererModule gRendererDeko3D = {
     dk_force_reload_level,   // force_reload_level
     dk_force_reload_common,  // force_reload_common
     dk_set_pmode_alp,        // set_pmode_alp
+    dk_send_movie_frame,     // send_movie_frame
+    dk_discard_next_chain,   // discard_next_chain
     GfxPipeline::Deko3D,     // pipeline
     "deko3d (P1 skeleton)"   // name
 };

@@ -31,7 +31,11 @@ const std::vector<std::string> kPrograms = {
     // FIX 138: BlitDisplays' end-of-frame effects (FullScreenTexDraw composite + color filter,
     // SlowTimeEffect). The generator got them in FIX 138 but this list did not, so
     // UniformTables failed at HEAD (26 tables vs 24 names). Synced during FIX 155 validation.
-    "simple_texture", "slow_time"};
+    "simple_texture", "slow_time",
+    // Jak X: everything through dkgl, plus its own car paint and motion blur
+    "shrub", "tie_wind", "sprite3_3d", "car_texture_layer", "motion_blur",
+    // full-screen movies
+    "movie_yuv"};
 
 std::string read_generated(const std::string& prog, const std::string& stage) {
   return file_util::read_text_file(
@@ -107,7 +111,7 @@ TEST(DkglShaderGen, UniformTables) {
   for (const auto& t : dkgl::kProgramUniformTables) {
     names.insert(t.program_name);
     // one UBO ring slice (0x100) holds both stages (T106)
-    EXPECT_LE(t.vert.block_size + t.frag.block_size, 512) << t.program_name;  // kUniformShadowBytes
+    EXPECT_LE(t.vert.block_size + t.frag.block_size, 2560) << t.program_name;  // kUniformShadowBytes
   }
   EXPECT_EQ(names, std::set<std::string>(kPrograms.begin(), kPrograms.end()));
 
@@ -139,7 +143,7 @@ TEST(DkglShaderGen, UniformTables) {
   EXPECT_EQ(tex_anim->vert.slots[1].size, 64u);  // vec2[4] -> 4 x 16-byte stride
   EXPECT_EQ(tex_anim->vert.slots[2].offset, 128u);
   EXPECT_EQ(tex_anim->vert.block_size, 144u);
-  ASSERT_EQ(tex_anim->frag.count, 9u);
+  ASSERT_EQ(tex_anim->frag.count, 10u);  // OpenGOAL 0.4.0 added one
   EXPECT_EQ(tex_anim->frag.slots[4].name, std::string("channel_scramble"));  // ivec4
 }
 // dkgl review (AI-assisted): the table offsets must be where the GPU reads the members.

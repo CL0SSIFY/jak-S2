@@ -4,6 +4,7 @@
 #include "common/custom_data/Tfrag3Data.h"
 #include "common/util/Timer.h"
 
+#include "game/graphics/deko3d_renderer/dk_level_prep.h"
 #include "game/graphics/opengl_renderer/loader/GpuBufferPool.h"
 #include "game/graphics/texture/TexturePool.h"
 
@@ -23,7 +24,7 @@ struct LevelData {
   std::array<std::vector<TieOpenGL>, tfrag3::TIE_GEOS> tie_data;
   std::array<std::vector<GLuint>, tfrag3::TIE_GEOS> tfrag_vertex_data;
   std::vector<GLuint> shrub_vertex_data;
-  GLuint collide_vertices;
+  GLuint collide_vertices = 0;
 
   GLuint merc_vertices;
   GLuint merc_indices;
@@ -42,6 +43,7 @@ struct LevelData {
   // `textures` may hold the same name more than once - unload dedupes it.
   std::unordered_map<u64, u32> tex_dedup;
   int tex_dedup_hits = 0;
+  dkprep::LevelPrep dk_prep;  // FIX 193: made by the loader thread, read by ShrubDk/TieDk
 };
 
 struct MercRef {
@@ -60,6 +62,7 @@ struct LoaderInput {
   // FIX 33 (AI-assisted): pooled GL buffers; null only acceptable for stages
   // that never allocate buffers.
   GpuBufferPool* buffers = nullptr;
+  size_t uploaded_bytes = 0;
 };
 
 class LoaderStage {

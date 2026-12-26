@@ -32,6 +32,20 @@ namespace dkgl {
 extern bool g_dkgl_copyprobe;
 }
 
+struct PcMotionBlur {
+  float amount;
+  float direction;
+  float blur_sx;
+  float blur_sy;
+  int32_t min_x;
+  int32_t min_y;
+  int32_t sx;
+  int32_t sy;
+  int32_t full_sx;
+  int32_t full_sy;
+  int32_t pad[2];
+};
+
 /*!
  * The BlitDisplays renderer does various blitting and effects on the previous frame
  */
@@ -47,11 +61,17 @@ class BlitDisplays : public BucketRenderer {
   void apply_color_filter(SharedRenderState* render_state, ScopedProfilerNode& prof);
   // FIX 138 (AI-assisted): read-only pending state for the dkgl copyback wiring/probe.
   BlitPendingInfo pending_effects() const;
+  void apply_motion_blur(SharedRenderState* render_state, ScopedProfilerNode& prof);
 
  private:
   std::unique_ptr<FramebufferCopier> m_copier;
   FramebufferCopier m_blur_old_copier;
   FramebufferCopier m_blur_new_copier;
+#ifdef __SWITCH__
+  // half-size picture for the speed blur, before and after blurring (AI-assisted)
+  FramebufferCopier m_motion_copier;
+  std::unique_ptr<FramebufferTexturePair> m_motion_blurred;
+#endif
   GpuTexture* m_gpu_tex;
   u32 m_tbp;
   bool m_copy_back_pending = false;
@@ -61,6 +81,7 @@ class BlitDisplays : public BucketRenderer {
   float m_slow_time_amount = 0;
   math::Vector4f m_color_filter;
   PcZoomBlur m_zoom_blur;
+  std::vector<PcMotionBlur> m_motion_blurs;
   FullScreenTexDraw m_fullscreen_tex_draw;
   FullScreenDraw m_color_draw;
   SlowTimeEffect m_slow_time_effect;

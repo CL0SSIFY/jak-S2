@@ -20,6 +20,7 @@
 #include "common/versions/versions.h"                // §7.2 phase 1: set_game pick
 
 #include "game/graphics/deko3d_renderer/dk_buffer_pool.h"
+#include "game/graphics/deko3d_renderer/dk_index_ring.h"
 #include "game/graphics/deko3d_renderer/dk_texture_gpu.h"
 #include "game/graphics/deko3d_renderer/dkgl/dkgl_frame.h"
 #include "game/graphics/gfx.h"  // Step 6: g_global_settings.lod_tfrag
@@ -254,6 +255,37 @@ constexpr BucketPass kJak3Passes[20] = {
     {kJak3Lvl(jak3::BucketId::TFRAG_L0_ALPHA, jak3::BucketId::TFRAG_L1_ALPHA, 9),
      false, false, true, TK::TRANS, TK::TRANS},
 };
+// Jak X (AI-assisted): jak3's pair per level for its 6 background levels, first viewport. The
+// water tfrag stays in dkgl like jak2/jak3.
+constexpr int kJakXLvl(jakx::BucketId a, jakx::BucketId b, int i) {
+  return (int)a + ((int)b - (int)a) * i;
+}
+constexpr BucketPass kJakXPasses[12] = {
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_TFRAG_VP0, jakx::BucketId::TFRAG_L1_TFRAG_VP0, 0),
+     false, false, false, TK::NORMAL, TK::NORMAL},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_TFRAG_VP0, jakx::BucketId::TFRAG_L1_TFRAG_VP0, 1),
+     false, false, false, TK::NORMAL, TK::NORMAL},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_TFRAG_VP0, jakx::BucketId::TFRAG_L1_TFRAG_VP0, 2),
+     false, false, false, TK::NORMAL, TK::NORMAL},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_TFRAG_VP0, jakx::BucketId::TFRAG_L1_TFRAG_VP0, 3),
+     false, false, false, TK::NORMAL, TK::NORMAL},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_TFRAG_VP0, jakx::BucketId::TFRAG_L1_TFRAG_VP0, 4),
+     false, false, false, TK::NORMAL, TK::NORMAL},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_TFRAG_VP0, jakx::BucketId::TFRAG_L1_TFRAG_VP0, 5),
+     false, false, false, TK::NORMAL, TK::NORMAL},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_ALPHA_VP0, jakx::BucketId::TFRAG_L1_ALPHA_VP0, 0),
+     false, false, true, TK::TRANS, TK::TRANS},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_ALPHA_VP0, jakx::BucketId::TFRAG_L1_ALPHA_VP0, 1),
+     false, false, true, TK::TRANS, TK::TRANS},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_ALPHA_VP0, jakx::BucketId::TFRAG_L1_ALPHA_VP0, 2),
+     false, false, true, TK::TRANS, TK::TRANS},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_ALPHA_VP0, jakx::BucketId::TFRAG_L1_ALPHA_VP0, 3),
+     false, false, true, TK::TRANS, TK::TRANS},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_ALPHA_VP0, jakx::BucketId::TFRAG_L1_ALPHA_VP0, 4),
+     false, false, true, TK::TRANS, TK::TRANS},
+    {kJakXLvl(jakx::BucketId::TFRAG_L0_ALPHA_VP0, jakx::BucketId::TFRAG_L1_ALPHA_VP0, 5),
+     false, false, true, TK::TRANS, TK::TRANS},
+};
 constexpr int kNumPasses = sizeof(kJak1Passes) / sizeof(kJak1Passes[0]);
 constexpr int kJak2NumPassesT = sizeof(kJak2Passes) / sizeof(kJak2Passes[0]);
 constexpr int kJak3NumPassesT = sizeof(kJak3Passes) / sizeof(kJak3Passes[0]);
@@ -268,7 +300,6 @@ int s_pass_count = kNumPasses;
 constexpr int kJak1LevelMax = 2;                // jak1 LEVEL_MAX (num_vis_to_copy)
 constexpr uint32_t kMaxDraws = 2500;            // keeps the frame cmd slice from overflowing
 constexpr int kTodColors = 8192;                // TFragment::TIME_OF_DAY_COLOR_COUNT
-constexpr int kIdxSlots = 3;                    // index ring slots; see ring_begin()
 
 struct Captured {
   bool valid = false;
@@ -276,6 +307,7 @@ struct Captured {
 };
 Captured s_cap[kMaxPasses];
 uint8_t s_fog[4] = {0, 0, 0, 0};
+int s_init_qwc = 2;  // GS packet that opens a tfrag bucket; Jak X also sets frame, zbuf, scissor
 dktf::FrameDraws s_frame;
 
 // ---- R1 replay golden: a text list of what build_frame built, GPU addresses left out so the
@@ -331,7 +363,7 @@ bool write_file(const char* path, const void* data, size_t n) {
 bool looks_like_tfrag_init(const DmaFollower& d) {
   return d.current_tag_vifcode0().kind == VifCode::Kind::NOP &&
          d.current_tag_vifcode1().kind == VifCode::Kind::DIRECT &&
-         d.current_tag_vifcode1().immediate == 2;
+         d.current_tag_vifcode1().immediate == s_init_qwc;
 }
 
 // One bucket, same reads as TFragment::render (non-child mode). Returns true with
@@ -388,33 +420,8 @@ bool walk_bucket(const void* data,
   return got;
 }
 
-// ---- per-frame index ring: kIdxSlots pool chunks, one per frame -------------------------
-// A slot is rewritten kIdxSlots builds later. Each build is followed by one present, and
-// present N waits for frame N-2's fence, so by build k+3 frame k's GPU work is finished.
-struct IdxSlot {
-  dkpool::PoolBuffer pb;
-  uint32_t used = 0;
-  uint32_t want = 0;  // bytes the last build in this slot would have needed
-};
-IdxSlot s_idx[kIdxSlots];
+dkidx::IndexRing s_ring(4u << 20);  // FIX 193
 uint32_t s_build = 0;
-
-IdxSlot* ring_begin() {
-  IdxSlot* s = &s_idx[s_build % kIdxSlots];
-  s->used = 0;
-  dkpool::BufferPool* pool = dkdev::buffer_pool();
-  const uint32_t need = std::max<uint32_t>(4u << 20, s->want + s->want / 2);
-  if (pool && (!s->pb.ok() || s->pb.capacity < s->want)) {
-    if (s->pb.ok()) {
-      pool->release(s->pb.id);  // safe: this slot's last frame is done (see above)
-    }
-    s->pb = pool->acquire(need);
-    switch_run_logf("[dk] tfrag index ring slot %u: %u KB %s", s_build % kIdxSlots, need >> 10,
-                    s->pb.ok() ? "ok" : "FAILED");
-  }
-  s->want = 0;
-  return s;
-}
 
 // ---- time-of-day palettes: one 8192x1 RGBA8 texture per tree, recycled -----------------
 struct TodEntry {
@@ -540,8 +547,24 @@ const FrameDraws& frame_draws() {
 // below), so s_vis_bucket < 0 = the jak1 path.
 static int s_occ_levels = 0;
 static int s_vis_bucket = -1;
+static int s_vis_packets = 0;  // vis packets in that bucket; only the first s_occ_levels are kept
+static bool s_jakx = false;
+
+void jakx_camera_offset(std::array<math::Vector4f, 4>* pc_camera, const math::Vector4f& hvdf_off) {
+  if (!s_jakx) {
+    return;
+  }
+  const float x_offset = (hvdf_off.x() - 2048.f) / 256.f;
+  const float y_offset = (hvdf_off.y() - 2048.f) / -128.f;
+  for (int row = 0; row < 3; row++) {
+    (*pc_camera)[row][0] += x_offset * (*pc_camera)[row][3];
+    (*pc_camera)[row][1] += y_offset * (*pc_camera)[row][3];
+  }
+}
 
 void set_game(GameVersion v) {
+  s_jakx = v == GameVersion::JakX;
+  s_init_qwc = s_jakx ? 5 : 2;  // TFragment.cpp INIT_GS_SET_QWC_JAKX
   if (v == GameVersion::Jak2) {
     s_passes = kJak2Passes;
     s_pass_count = kJak2NumPassesT;
@@ -552,12 +575,18 @@ void set_game(GameVersion v) {
     s_pass_count = kJak3NumPassesT;
     s_occ_levels = 10;                             // jak3::LEVEL_MAX
     s_vis_bucket = (int)jak3::BucketId::BUCKET_2;
+  } else if (v == GameVersion::JakX) {
+    s_passes = kJakXPasses;
+    s_pass_count = sizeof(kJakXPasses) / sizeof(kJakXPasses[0]);
+    s_occ_levels = jakx::BACKGROUND_LEVEL_MAX;
+    s_vis_bucket = (int)jakx::BucketId::BUCKET2;
   } else {
     s_passes = kJak1Passes;
     s_pass_count = kNumPasses;
     s_occ_levels = 0;
     s_vis_bucket = -1;
   }
+  s_vis_packets = s_jakx ? jakx::PRIS_LEVEL_MAX : s_occ_levels;
 }
 
 int pass_count() {
@@ -593,14 +622,14 @@ static void capture_fog_gen2(const void* data, uint32_t buckets_base) {
   }
   DmaFollower d(data, buckets_base + 16 * s_vis_bucket);
   d.read_and_advance();  // the bucket's own NEXT (size 0)
-  for (int i = 0; i < s_occ_levels && !d.ended(); i++) {
+  for (int i = 0; i < s_vis_packets && !d.ended(); i++) {
     auto p = d.read_and_advance();
     if (p.vifcode1().kind != VifCode::Kind::PC_PORT) {
       break;  // same stop as VisDataHandler::render
     }
     const u32 vif0 = p.vif0();
     memcpy(s_fog, &vif0, 4);
-    if (p.size_bytes == 128 * 16) {
+    if (p.size_bytes == 128 * 16 && i < s_occ_levels) {
       memcpy(s_occ[i], p.data, 128 * 16);
       s_occ_valid[i] = true;
     }
@@ -725,7 +754,9 @@ void build_frame(Loader* loader) {
     gold("fog %u %u %u %u", s_fog[0], s_fog[1], s_fog[2], s_fog[3]);
   }
   s_build++;
-  IdxSlot* ring = ring_begin();
+  dkpool::BufferPool* pool = dkdev::buffer_pool();
+  s_ring.begin(pool);
+  uint32_t ring_used = 0;
   static std::vector<u8> vis;
   static std::vector<std::pair<int, int>> groups;
   static std::vector<u32> idx;
@@ -745,7 +776,8 @@ void build_frame(Loader* loader) {
     const uint8_t cam_idx = (uint8_t)s_frame.cams.size();
     CamParams cp;
     memcpy(cp.camera, cam.camera, sizeof(cp.camera));
-    const auto pcm = make_new_cam_mat(cam.rot, cam.perspective, cam.fog.x(), cam.hvdf_off.z());
+    auto pcm = make_new_cam_mat(cam.rot, cam.perspective, cam.fog.x(), cam.hvdf_off.z());
+    jakx_camera_offset(&pcm, cam.hvdf_off);
     memcpy(cp.pc_camera, pcm.data(), sizeof(cp.pc_camera));
     cp.hvdf_off = cam.hvdf_off;
     cp.trans = cam.trans;
@@ -811,17 +843,18 @@ void build_frame(Loader* loader) {
         gold("tree pass %d t %zu kind %d idx %u tris %u hash %08x", b, t, (int)tree.kind, n, tris,
              fnv1a(idx.data(), bytes));
       }
-      ring->want += bytes;
-      if (!ring->pb.ok() || ring->used + bytes > ring->pb.capacity) {
+      uint64_t idx_gpu = 0;
+      uint8_t* idx_cpu = s_ring.reserve(pool, bytes, &idx_gpu);
+      if (idx_cpu == nullptr) {
         s_frame.dropped += (uint32_t)tree.draws.size();
         if (s_golden) {
           gold("drop pass %d tree %zu ring-full", b, t);
         }
-        continue;  // ring_begin grows the slot next time this slot comes round
+        continue;  // GPU memory pool full
       }
-      const uint32_t base = ring->used;
-      memcpy(ring->pb.cpu + base, idx.data(), bytes);
-      ring->used += (bytes + 255) & ~255u;
+      const uint32_t base = ring_used;  // only for the golden text
+      ring_used += (bytes + 255) & ~255u;
+      memcpy(idx_cpu, idx.data(), bytes);
       s_frame.tris += tris;
 
       for (size_t i = 0; i < tree.draws.size(); i++) {
@@ -836,7 +869,7 @@ void build_frame(Loader* loader) {
         DrawCmd c;
         c.vert_gpu = vb->gpu;
         c.vert_bytes = vb->capacity;
-        c.idx_gpu = ring->pb.gpu + base + (uint64_t)groups[i].first * 4;
+        c.idx_gpu = idx_gpu + (uint64_t)groups[i].first * 4;
         c.idx_count = (uint32_t)groups[i].second;
         if (draw.tree_tex_id >= 0 && (size_t)draw.tree_tex_id < ld->textures.size()) {
           c.tex_id = ld->textures[draw.tree_tex_id];
@@ -862,7 +895,6 @@ void build_frame(Loader* loader) {
       }
     }
   }
-  ring->want = std::max(ring->want, ring->used);
   tod_evict_unused();
   if (s_golden) {
     gold("sum draws %zu tris %u dropped %u alpha %u", s_frame.draws.size(), s_frame.tris,

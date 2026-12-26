@@ -1,32 +1,32 @@
 # Set a more convenient ARM flag
 # match the __aarch64__ source guards
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" OG_PROCESSOR_LOWER)
-if(OG_PROCESSOR_LOWER MATCHES "^(arm64|aarch64)$")
+if (OG_PROCESSOR_LOWER MATCHES "^(arm64|aarch64)$")
     set(ARM64_ARCH TRUE)
     message(STATUS "ARM64 architecture detected (${CMAKE_SYSTEM_PROCESSOR})")
-else()
+else ()
     set(ARM64_ARCH FALSE)
     message(STATUS "Non-ARM64 architecture detected (${CMAKE_SYSTEM_PROCESSOR})")
-endif()
+endif ()
 
-if(ARM64_ARCH)
+if (ARM64_ARCH)
     # Add your ARM64-specific configuration or build options here
     set(OG_ASM_FUNCS_FILE kernel/asm_funcs_arm64.s)
     enable_language(ASM)
     set(CMAKE_ASM_SOURCE_FILE_EXTENSIONS ${CMAKE_ASM_SOURCE_FILE_EXTENSIONS} s)
     # pass -arch only to Apple Clang
-    if(APPLE)
+    if (APPLE)
         set_source_files_properties(${OG_ASM_FUNCS_FILE} PROPERTIES COMPILE_FLAGS "-arch arm64 -g")
-    else()
+    else ()
         set_source_files_properties(${OG_ASM_FUNCS_FILE} PROPERTIES COMPILE_FLAGS "-g")
-    endif()
-else()
+    endif ()
+else ()
     set(OG_ASM_FUNCS_FILE kernel/asm_funcs_x86_64.asm)
     enable_language(ASM_NASM)
     set(CMAKE_ASM_NASM_SOURCE_FILE_EXTENSIONS ${CMAKE_ASM_NASM_SOURCE_FILE_EXTENSIONS} asm)
     set(CMAKE_ASM_NASM_COMPILE_OBJECT "<CMAKE_ASM_NASM_COMPILER> <INCLUDES> -f ${CMAKE_ASM_NASM_OBJECT_FORMAT} -o <OBJECT> <SOURCE>")
     set_source_files_properties(${OG_ASM_FUNCS_FILE} PROPERTIES COMPILE_FLAGS "-g")
-endif()
+endif ()
 
 set(RUNTIME_SOURCE
         external/discord_jak1.cpp
@@ -76,9 +76,11 @@ set(RUNTIME_SOURCE
         graphics/opengl_renderer/ocean/OceanTexture_PC.cpp
         graphics/opengl_renderer/ocean/OceanTexture.cpp
         graphics/opengl_renderer/opengl_utils.cpp
+        graphics/opengl_renderer/MovieRenderer.cpp
         graphics/opengl_renderer/OpenGLRenderer.cpp
         graphics/opengl_renderer/Profiler.cpp
         graphics/opengl_renderer/ProgressRenderer.cpp
+        graphics/opengl_renderer/SkyViewportRenderer.cpp
         graphics/opengl_renderer/Shader.cpp
         graphics/opengl_renderer/Shadow_PS2.cpp
         graphics/opengl_renderer/ShadowRenderer.cpp
@@ -92,7 +94,11 @@ set(RUNTIME_SOURCE
         graphics/opengl_renderer/sprite/Sprite3.cpp
         graphics/opengl_renderer/TextureAnimator.cpp
         graphics/opengl_renderer/TextureAnimatorDefs.cpp
+        graphics/opengl_renderer/TextureAnimatorDefsJak2.cpp
+        graphics/opengl_renderer/TextureAnimatorDefsJak3.cpp
+        graphics/opengl_renderer/TextureAnimatorDefsJakX.cpp
         graphics/opengl_renderer/TextureUploadHandler.cpp
+        graphics/opengl_renderer/CarTextureRenderer.cpp
         graphics/opengl_renderer/VisDataHandler.cpp
         graphics/opengl_renderer/Warp.cpp
         graphics/pipelines/opengl.cpp
@@ -126,8 +132,10 @@ set(RUNTIME_SOURCE
         graphics/texture/jak1_tpage_dir.cpp
         graphics/texture/jak2_tpage_dir.cpp
         graphics/texture/jak3_tpage_dir.cpp
+        graphics/texture/jakx_tpage_dir.cpp
         graphics/texture/TextureConverter.cpp
         graphics/texture/TexturePool.cpp
+        graphics/video/VideoDecoder.cpp
         ${OG_ASM_FUNCS_FILE}
         kernel/common/fileio.cpp
         kernel/common/kboot.cpp
@@ -185,7 +193,11 @@ set(RUNTIME_SOURCE
         kernel/jakx/kmachine.cpp
         kernel/jakx/kmachine_extras.cpp
         kernel/jakx/kmalloc.cpp
+        kernel/jakx/kfmv.cpp
         kernel/jakx/kmemcard.cpp
+        kernel/jakx/knetwork.cpp
+        kernel/jakx/knetwork_lan.cpp
+        kernel/jakx/local_wireless.cpp
         kernel/jakx/kprint.cpp
         kernel/jakx/kscheme.cpp
         kernel/jakx/ksocket.cpp
@@ -269,6 +281,28 @@ set(RUNTIME_SOURCE
         mips2c/jak3_functions/ocean.cpp
         mips2c/jak3_functions/ocean_vu0.cpp
         mips2c/jak3_functions/generic_merc.cpp
+        mips2c/jakx_functions/collide_func.cpp
+        mips2c/jakx_functions/debug.cpp
+        mips2c/jakx_functions/font.cpp
+        mips2c/jakx_functions/generic_effect.cpp
+        mips2c/jakx_functions/joint.cpp
+        mips2c/jakx_functions/lights.cpp
+        mips2c/jakx_functions/sky.cpp
+        mips2c/jakx_functions/texture.cpp
+        mips2c/jakx_functions/particle_curves.cpp
+        mips2c/jakx_functions/cloth.cpp
+        mips2c/jakx_functions/collide_hash.cpp
+        mips2c/jakx_functions/spatial_hash.cpp
+        mips2c/jakx_functions/sparticle.cpp
+        mips2c/jakx_functions/sparticle_launcher.cpp
+        mips2c/jakx_functions/nav_control.cpp
+        mips2c/jakx_functions/nav_engine.cpp
+        mips2c/jakx_functions/merc_blend_shape.cpp
+        mips2c/jakx_functions/wvehicle_part.cpp
+        mips2c/jakx_functions/ripple.cpp
+        mips2c/jakx_functions/shadow.cpp
+        mips2c/jakx_functions/ocean.cpp
+        mips2c/jakx_functions/generic_merc.cpp
         mips2c/mips2c_table.cpp
         overlord/common/dma.cpp
         overlord/common/fake_iso.cpp
@@ -388,7 +422,7 @@ set(RUNTIME_SOURCE
         tools/subtitle_editor/subtitle_editor_db.cpp
         tools/subtitle_editor/subtitle_editor_repl_client.cpp
         tools/subtitle_editor/subtitle_editor.cpp
-        )
+)
 
 add_subdirectory(sound)
 
@@ -488,6 +522,7 @@ if(NINTENDO_SWITCH)
                     etie.vert etie.frag etie_base.vert etie_base.frag
                     merc2.vert merc2.frag
                     sprite3.vert sprite3.frag sprite3_ez.frag
+                    sprite_lowres.vert sprite_lowres_depth.frag sprite_lowres_comp.frag
                     direct.vert direct.frag
                     eye.vert eye.frag
                     ocean_common.vert ocean_common.frag
@@ -533,6 +568,7 @@ if(NINTENDO_SWITCH)
                       dkgl/direct_basic.vert dkgl/direct_basic.frag  # far ocean
                       dkgl/direct_basic_textured.vert dkgl/direct_basic_textured.frag
                       dkgl/direct_basic_textured_fast.frag  # hand-written, see file header
+                      dkgl/direct_basic_textured_simple.frag dkgl/direct_basic_textured_simple_fast.frag
                       dkgl/solid_color.vert dkgl/solid_color.frag  # blackout fade
                       dkgl/emerc.vert dkgl/emerc.frag  # TODO #5: merc envmap shine
                       dkgl/merc2.vert dkgl/merc2.frag  # #19: characters via dkgl
@@ -552,7 +588,15 @@ if(NINTENDO_SWITCH)
                       # FIX 138: BlitDisplays end-of-frame effects via dkgl
                       # (zoom-blur / slow-time / copy-back / color-filter draws)
                       dkgl/simple_texture.vert dkgl/simple_texture.frag
-                      dkgl/slow_time.vert dkgl/slow_time.frag)
+                      dkgl/slow_time.vert dkgl/slow_time.frag
+                      # Jak X: the whole world through dkgl, car paint, speed blur
+                      dkgl/shrub.vert dkgl/shrub.frag
+                      dkgl/tie_wind.vert dkgl/tie_wind.frag
+                      dkgl/sprite3_3d.vert dkgl/sprite3_3d.frag
+                      dkgl/car_texture_layer.vert dkgl/car_texture_layer.frag
+                      dkgl/motion_blur.vert dkgl/motion_blur.frag
+                      # Jak X: full-screen movies
+                      dkgl/movie_yuv.vert dkgl/movie_yuv.frag)
     set(_DKGL_OUTS "")
     foreach(_sh ${_DKGL_SHADERS})
         string(REPLACE "." "_" _nm ${_sh})
@@ -591,6 +635,7 @@ if(NINTENDO_SWITCH)
                       # T127: both stages of the distorter differ (vert HEIGHT_SCALE,
                       # frag SCISSOR_HEIGHT)
                       dkgl/sprite_distort.vert dkgl/sprite_distort.frag
+                      dkgl/shrub.vert dkgl/tie_wind.vert dkgl/sprite3_3d.vert  # Jak X
                       # J9 (AI-assisted): hfrag is a jak3-only native pass; its vert
                       # baked the jak1 y-scale and drew the mountains ~1.86x too tall.
                       hfrag.vert)
@@ -632,11 +677,26 @@ if(WIN32)
     target_link_libraries(runtime mman)
 elseif(NOT NINTENDO_SWITCH)
     target_link_libraries(runtime pthread dl)
-endif()
+endif ()
+
+if (TARGET ffmpeg)
+    target_sources(runtime PRIVATE graphics/video/FFmpegVideoDecoder.cpp)
+    target_compile_definitions(runtime PRIVATE OPENGOAL_FFMPEG)
+    target_link_libraries(runtime ffmpeg)
+endif ()
 
 add_executable(gk main.cpp)
 target_link_libraries(gk runtime)
-if(WIN32)
+if (TARGET ffmpeg AND NOT NINTENDO_SWITCH)
+    add_custom_command(TARGET gk POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_RUNTIME_LIBS} $<TARGET_FILE_DIR:gk>)
+    if (APPLE)
+        set_target_properties(gk PROPERTIES BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
+    elseif (UNIX)
+        set_target_properties(gk PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+    endif ()
+endif ()
+if (WIN32)
     set_target_properties(gk PROPERTIES VS_DPI_AWARE "PerMonitor")
 endif()
 
@@ -649,6 +709,9 @@ if(NINTENDO_SWITCH)
     # three egl_switch.c call sites fired and *why* nwindow rejected the buffer.
     target_link_options(gk PRIVATE
         "-Wl,--wrap=fatalThrow"
+        "-Wl,--wrap=hidSendVibrationValues"
+        "-Wl,--wrap=hidLaShowControllerSupportForSystem"
+        "-Wl,--wrap=hidInitializeVibrationDevices"
         "-Wl,--wrap=nwindowQueueBuffer"
         # FIX 7q -- threadExit is where the 0x1159 abort actually lives (verified by
         # disassembling libnx's thread.o: cbz ThreadVars.thread_ptr -> diagAbortWithResult).
@@ -681,6 +744,7 @@ if(NINTENDO_SWITCH)
     # 2026-11-15 (AI-assisted, user choice): the home-menu icon is the OpenGOAL logo again
     # (gk-logo-jakN.jpg = the FIX 61 app256 masks as 256x256 JPEG; hbmenu only reads JPEG).
     # The box-art gk-icon-jakN.jpg files stay as the fallback.
+    # 2026-12-23 (AI-assisted, user choice): new box art, gk-cover-jakN.jpg. The NSP launchers use the same files.
     if(SWITCH_GAME STREQUAL "all")
         # Multi-game launcher (AI-assisted): generic OpenGOAL title + icon.
         set(GK_NRO_TITLE "OpenGOAL")
@@ -688,15 +752,20 @@ if(NINTENDO_SWITCH)
         set(GK_NRO_ICON_FALLBACK "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-icon.jpg")
     elseif(SWITCH_GAME STREQUAL "jak2")
         set(GK_NRO_TITLE "Jak II")
-        set(GK_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-logo-jak2.jpg")
+        set(GK_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-cover-jak2.jpg")
         set(GK_NRO_ICON_FALLBACK "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-icon-jak2.jpg")
     elseif(SWITCH_GAME STREQUAL "jak3")
         set(GK_NRO_TITLE "Jak 3")
-        set(GK_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-logo-jak3.jpg")
+        set(GK_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-cover-jak3.jpg")
         set(GK_NRO_ICON_FALLBACK "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-icon-jak3.jpg")
+    elseif(SWITCH_GAME STREQUAL "jakx")
+        # Jak X (AI-assisted): no logo of its own yet, so the generic OpenGOAL icon.
+        set(GK_NRO_TITLE "Jak X: Combat Racing")
+        set(GK_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-icon-opengoal.jpg")
+        set(GK_NRO_ICON_FALLBACK "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-icon.jpg")
     else()
         set(GK_NRO_TITLE "Jak and Daxter")
-        set(GK_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-logo-jak1.jpg")
+        set(GK_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-cover-jak1.jpg")
         set(GK_NRO_ICON_FALLBACK "${CMAKE_CURRENT_SOURCE_DIR}/switch/gk-icon-jak1.jpg")
     endif()
 

@@ -85,6 +85,7 @@ class FullScreenTexDraw {
   ~FullScreenTexDraw();
   FullScreenTexDraw(const FullScreenTexDraw&) = delete;
   FullScreenTexDraw& operator=(const FullScreenTexDraw&) = delete;
+  void draw_bound_shader(ScopedProfilerNode& prof);
   void draw(const math::Vector4f& color,
             const math::Vector2f& tex0,
             const math::Vector2f& tex1,
@@ -113,6 +114,8 @@ class FramebufferCopier {
                        int y0,
                        int x1,
                        int y1);
+  // Smooth copy of the whole framebuffer to another size; the copy is sampled smoothly too.
+  void copy_scaled_now(int render_fb_w, int render_fb_h, GLuint render_fb, int w, int h);
   void copy_back_now(int render_fb_w, int render_fb_h, GLuint render_fb);
   u64 texture() const { return m_fbo_texture; }
   int width() const { return m_fbo_width; }

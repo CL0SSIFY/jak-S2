@@ -13,6 +13,9 @@
 // <string.h> only) so it cannot reintroduce the u128 include-order problem.
 #include "game/switch/link_bases.h"
 #include "game/switch/log_paths.h"
+#include "game/switch/stall_watch.h"  // step names for the freeze log
+#include "game/switch/net_log_host.h"  // FIX 198
+#include "game/switch/thread_plan.h"  // FIX 188
 // FIX 7s: BSD sockets for the live network log. libnx routes these through its bsd:u
 // driver; all plain libc/POSIX headers, no u128 clash.
 #include <errno.h>
@@ -191,8 +194,10 @@ bool applet_pump() {
   static int s_last_opmode = -1;
   static int s_log_budget = 24;
 
+  g_switch_render_stage.enter("input: system messages");
   const bool keep_running = appletMainLoop();
 
+  g_switch_render_stage.enter("input: focus and dock state");
   const int focus = (int)appletGetFocusState();
   const int opmode = (int)appletGetOperationMode();
   if ((focus != s_last_focus || opmode != s_last_opmode) && s_log_budget > 0) {
@@ -292,7 +297,33 @@ void switch_thread_core_report(const char* role) {
                   (unsigned long long)mask, thread_ok ? "" : " (mask query FAILED)");
 }
 
+// FIX 188 (AI-assisted): see thread_plan.h. gk_noprio.txt in the game's folder = old behaviour (A/B).
+static void apply_thread_plan(const char* role) {
+  static const bool s_off = access(SWITCH_LOG_PATH("gk_noprio.txt"), F_OK) == 0;
+  if (s_off) {
+    return;
+  }
+  u64 proc_mask = 0;
+  svcGetInfo(&proc_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+  const ThreadPlan plan = thread_plan(role, proc_mask);
+  s32 before = -1;
+  svcGetThreadPriority(&before, CUR_THREAD_HANDLE);
+  Result prc = 0;
+  Result mrc = 0;
+  if (plan.priority >= 0 && before > plan.priority) {  // only ever make a thread more important
+    prc = svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)plan.priority);
+  }
+  if (plan.mask != 0) {
+    mrc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, plan.ideal_core, plan.mask);
+  }
+  s32 after = -1;
+  svcGetThreadPriority(&after, CUR_THREAD_HANDLE);
+  switch_run_logf("[cores] FIX 188 %-9s priority %d -> %d (0x%x) | core 3 %s (0x%x)", role, before,
+                  after, prc, (proc_mask & 0x8) ? "allowed" : "not allowed", mrc);
+}
+
 unsigned int switch_pin_current_thread(const char* role, int core) {
+  apply_thread_plan(role);
   // FIX 70b: pinning is opt-in via sdmc:/gk_pin.txt -- the F70 hardware test
   // showed the pin layout above regressed frame pacing (see the block comment
   // for the numbers). Without the flag we only report, and the thread keeps
@@ -379,6 +410,18 @@ unsigned long long switch_thread_cpu_ns() {
     return 0;
   }
   return armTicksToNs(ticks);
+}
+
+void switch_core_proof(const char* role, const char* what) {
+  // The kernel gives a per-core count only for the core the thread is on right now.
+  const u32 core = svcGetCurrentProcessorNumber();
+  u64 here = 0, total = 0;
+  const Result rc =
+      svcGetInfo(&here, InfoType_ThreadTickCount, threadGetCurHandle(), (u64)core);
+  svcGetInfo(&total, InfoType_ThreadTickCount, threadGetCurHandle(), (u64)-1);
+  switch_run_logf("[cores] %s worked on %s: now on core %u, %.1f%% of its %.0f ms CPU there (0x%x)",
+                  role, what, core, total ? 100.0 * (double)here / (double)total : 0.0,
+                  (double)armTicksToNs(total) / 1e6, rc);
 }
 
 void switch_core_diag_periodic(const char* role) {
@@ -861,33 +904,21 @@ static struct sockaddr_in s_frame_host;
 static bool s_frame_host_valid = false;
 
 void switch_net_log_init() {
-  // Host is read from the SD card so the listener address can change without a rebuild.
-  // Format: "192.168.0.30:9000" (port optional).
-  char host[64] = "192.168.0.30";
+  // FIX 198 (AI-assisted): only when asked for: gk_log_host.txt, or a start over wifi with nxlink.
+  // The old built-in address cost 2 s at every start and sent the log to a stranger's network.
+  std::string host;
   int port = 9000;
+  bool have_host = false;
   int cf = open("sdmc:/gk_log_host.txt", O_RDONLY);
   if (cf >= 0) {
     char raw[64] = {0};
-    ssize_t got = read(cf, raw, sizeof(raw) - 1);
+    const ssize_t got = read(cf, raw, sizeof(raw) - 1);
     close(cf);
-    if (got > 0) {
-      // Trim whitespace/newlines, then split off an optional ":port".
-      char* end = raw + got;
-      while (end > raw && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) {
-        *--end = '\0';
-      }
-      char* colon = strchr(raw, ':');
-      if (colon) {
-        *colon = '\0';
-        int p = atoi(colon + 1);
-        if (p > 0 && p < 65536) {
-          port = p;
-        }
-      }
-      if (raw[0]) {
-        snprintf(host, sizeof(host), "%s", raw);
-      }
-    }
+    have_host = got > 0 && switch_parse_log_host(raw, &host, &port);
+  }
+  if (!have_host && __nxlink_host.s_addr == 0) {
+    switch_run_logf("[net] live log off (no gk_log_host.txt)");
+    return;
   }
 
   static const SocketInitConfig cfg = {
@@ -917,14 +948,14 @@ void switch_net_log_init() {
   memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_port = htons((u16)port);
-  addr.sin_addr.s_addr = inet_addr(host);
+  addr.sin_addr.s_addr = inet_addr(host.c_str());
   // No gk_log_host.txt but launched over wifi by nxlink: log to `nxlink -s` on that Mac
   // (its stdio server, port 28771 = NXLINK_CLIENT_PORT).
-  if (cf < 0 && __nxlink_host.s_addr != 0) {
+  if (!have_host) {
     addr.sin_addr = __nxlink_host;
     port = 28771;
     addr.sin_port = htons((u16)port);
-    snprintf(host, sizeof(host), "%s", inet_ntoa(__nxlink_host));
+    host = inet_ntoa(__nxlink_host);
   }
 
   int flags = fcntl(fd, F_GETFL, 0);
@@ -948,7 +979,7 @@ void switch_net_log_init() {
   }
 
   if (!connected) {
-    switch_run_logf("[net] connect to %s:%d failed errno=%d -- SD log only", host, port, errno);
+    switch_run_logf("[net] connect to %s:%d failed errno=%d -- SD log only", host.c_str(), port, errno);
     close(fd);
     return;
   }
@@ -964,7 +995,32 @@ void switch_net_log_init() {
   s_net_fd.store(fd, std::memory_order_release);
   s_frame_host = addr;
   s_frame_host_valid = true;
-  switch_run_logf("[net] connected to %s:%d -- live log active", host, port);
+  switch_run_logf("[net] connected to %s:%d -- live log active", host.c_str(), port);
+}
+
+// Jak X LAN play (AI-assisted): the boot log's socket memory is too small for a game session.
+// Called when the player opens the network menu, so nobody else pays for the memory.
+bool switch_net_lan_init() {
+  static bool s_done = false;
+  if (s_done || s_net_fd.load(std::memory_order_acquire) >= 0) {
+    return true;  // a live log is connected: keep its sockets, the small buffers must do
+  }
+  static const SocketInitConfig cfg = {
+      0x4000,               // tcp_tx_buf_size
+      0x4000,               // tcp_rx_buf_size
+      0x10000,              // tcp_tx_buf_max_size
+      0x10000,              // tcp_rx_buf_max_size
+      0x2400,               // udp_tx_buf_size
+      0xA500,               // udp_rx_buf_size
+      4,                    // sb_efficiency
+      2,                    // num_bsd_sessions
+      BsdServiceType_User,  // bsd_service_type
+  };
+  socketExit();
+  const Result rc = socketInitialize(&cfg);
+  switch_run_logf("[net] lan sockets rc=0x%08x", (unsigned)rc);
+  s_done = R_SUCCEEDED(rc);
+  return s_done;
 }
 
 void switch_net_log_write(const char* data, int len) {
@@ -1717,6 +1773,56 @@ extern "C" Result __wrap_svcBreak(u32 breakReason, uintptr_t address, uintptr_t 
   switch_run_logf("[FATAL] svcBreak reason=%u payload=0x%08x lr_off=0x%llx",
                   (unsigned)breakReason, payload, (unsigned long long)(lr - anchor));
   return __real_svcBreak(breakReason, address, size);
+}
+
+// Freeze hunt (AI-assisted): SDL's controller update once took 3.7 s. These are its calls into the
+// system's controller service, so name them in the log when they block.
+static void note_slow_pad_call(const char* what, u64 start, Result rc) {
+  const u64 ms = armTicksToNs(armGetSystemTick() - start) / 1000000;
+  if (ms >= 50) {
+    switch_run_logf("[stall] %s took %llu ms (rc 0x%x)", what, (unsigned long long)ms, rc);
+  }
+}
+extern "C" Result __real_hidSendVibrationValues(const HidVibrationDeviceHandle* handles,
+                                                const HidVibrationValue* values,
+                                                s32 count);
+extern "C" Result __wrap_hidSendVibrationValues(const HidVibrationDeviceHandle* handles,
+                                                const HidVibrationValue* values,
+                                                s32 count) {
+  const u64 start = armGetSystemTick();
+  const Result rc = __real_hidSendVibrationValues(handles, values, count);
+  note_slow_pad_call("controller vibration", start, rc);
+  return rc;
+}
+extern "C" Result __real_hidInitializeVibrationDevices(HidVibrationDeviceHandle* handles,
+                                                       s32 total_handles,
+                                                       HidNpadIdType id,
+                                                       HidNpadStyleTag style);
+extern "C" Result __wrap_hidInitializeVibrationDevices(HidVibrationDeviceHandle* handles,
+                                                       s32 total_handles,
+                                                       HidNpadIdType id,
+                                                       HidNpadStyleTag style) {
+  const u64 start = armGetSystemTick();
+  const Result rc = __real_hidInitializeVibrationDevices(handles, total_handles, id, style);
+  note_slow_pad_call("controller vibration setup", start, rc);
+  return rc;
+}
+
+// SDL opens the system's Controllers screen when a controller changes its type (Joy-Cons attached or
+// detached). The game waits until the player closes it.
+extern "C" Result __real_hidLaShowControllerSupportForSystem(
+    HidLaControllerSupportResultInfo* result_info,
+    const HidLaControllerSupportArg* arg,
+    bool flag);
+extern "C" Result __wrap_hidLaShowControllerSupportForSystem(
+    HidLaControllerSupportResultInfo* result_info,
+    const HidLaControllerSupportArg* arg,
+    bool flag) {
+  const u64 start = armGetSystemTick();
+  const Result rc = __real_hidLaShowControllerSupportForSystem(result_info, arg, flag);
+  switch_run_logf("[pad] system Controllers screen was open for %llu ms (rc 0x%x)",
+                  (unsigned long long)(armTicksToNs(armGetSystemTick() - start) / 1000000), rc);
+  return rc;
 }
 
 #endif

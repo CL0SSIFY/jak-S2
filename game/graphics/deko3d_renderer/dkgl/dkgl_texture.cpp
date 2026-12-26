@@ -114,7 +114,7 @@ bool rev_blit_enabled() {
     char path[96];
     snprintf(path, sizeof(path), "sdmc:/switch/%s/gk_dkgl_revblit.txt",
              game_version_names[g_game_version]);
-    s_on = access(path, F_OK) == 0 ? 1 : 0;
+    s_on = g_game_version == GameVersion::JakX || access(path, F_OK) == 0 ? 1 : 0;
   }
   return s_on != 0;
 }
@@ -199,6 +199,85 @@ u32 materialize(TexObj& t, u32 gl_id) {
 }
 
 }  // namespace
+
+// Jak X car paint (AI-assisted): CarTextureRenderer draws INTO a level/pool texture. Those are
+// plain (often BCn) dktexgpu images that cannot be render targets, so the first use as one makes
+// a dkgl texture that takes the id's place: g_exported sends every later bind of the id to it.
+namespace {
+std::vector<u32> g_pool_targets;  // dktexgpu ids replaced this way
+
+bool pool_texture_size(u32 id, int* w, int* h) {
+#if defined(__SWITCH__)
+  u32 dw = 0, dh = 0, mips = 0, fmt = 0;
+  if (!dktexgpu::describe(id, &dw, &dh, &mips, &fmt)) {
+    return false;
+  }
+  *w = (int)dw;
+  *h = (int)dh;
+  return true;
+#else
+  (void)id, (void)w, (void)h;
+  return false;
+#endif
+}
+
+// w/h <= 0: the size of the texture it replaces. 0 = failed.
+u32 pool_target(u32 id, int w, int h) {
+  if (const auto it = g_exported.find(id); it != g_exported.end()) {
+    return it->second;
+  }
+  if ((w <= 0 || h <= 0) && !pool_texture_size(id, &w, &h)) {
+    return 0;
+  }
+#if defined(__SWITCH__)
+  // the level that owned a replaced texture is gone (dktexgpu never reuses an id)
+  for (size_t i = 0; i < g_pool_targets.size();) {
+    const auto it = g_exported.find(g_pool_targets[i]);
+    if (it == g_exported.end() || !dktexgpu::image_of(g_pool_targets[i])) {
+      if (it != g_exported.end()) {
+        const u32 gl_id = it->second;
+        delete_textures(1, &gl_id);
+      }
+      g_pool_targets[i] = g_pool_targets.back();
+      g_pool_targets.pop_back();
+    } else {
+      ++i;
+    }
+  }
+#endif
+  u32 gl_id = 0;
+  gen_textures(1, &gl_id);
+  TexObj* t = tex_by_gl(gl_id);
+  if (!t) {
+    return 0;
+  }
+  t->w = w;
+  t->h = h;
+  t->levels = 1;
+  for (int s = w > h ? w : h; s > 1; s /= 2) {
+    ++t->levels;  // full chain: CarTextureRenderer::end_target generates the mips
+  }
+  g_exported[id] = gl_id;
+  g_pool_targets.push_back(id);
+  return gl_id;
+}
+}  // namespace
+
+void get_tex_level_parameteriv(int level, u32 pname, int* out) {
+  if (!out) {
+    return;
+  }
+  const u32 bound = bound_texture(active_unit());
+  int w = 0, h = 0;
+  if (const TexObj* t = tex_by_gl(bound)) {
+    w = t->w;
+    h = t->h;
+  } else if (bound != 0 && bound < kTexIdBase) {
+    pool_texture_size(bound, &w, &h);
+  }
+  const int v = (pname == gl::TEXTURE_WIDTH ? w : pname == gl::TEXTURE_HEIGHT ? h : 0) >> level;
+  *out = v;
+}
 
 void set_drop_dk_images(bool on) {
   s_drop_dk_images = on;
@@ -332,6 +411,13 @@ void sampler_parameteri(u32 sampler, u32 pname, u32 param) {
 bool tex_image_2d(int level, u32 internal_format, int w, int h, u32 format, u32 type,
                   const void* data) {
   (void)format;
+  if (const u32 id = bound_texture(active_unit());
+      level == 0 && !data && id != 0 && id < kTexIdBase) {
+    // Jak X car paint: a pool texture respecified as a (larger) render target
+    const u32 target = pool_target(id, w, h);
+    set_bound_texture(target ? target : id);
+    return target != 0;
+  }
   TexObj* t = tex_by_gl(bound_texture(active_unit()));
   if (!t || level < 0 || level >= 16) {
     return false;
@@ -350,7 +436,8 @@ bool tex_image_2d(int level, u32 internal_format, int w, int h, u32 format, u32 
     t->levels = 1;
     return true;
   }
-  if (internal_format != gl::RGBA && internal_format != gl::RGBA8 && !rgb) {
+  if (internal_format != gl::RGBA && internal_format != gl::RGBA8 && !rgb &&
+      internal_format != 0x8229 /* GL_R8, movie planes: expanded below */) {
     ++g_bad_tex_format_count;
   }
   if (type != gl::UNSIGNED_INT_8_8_8_8_REV && type != gl::UNSIGNED_BYTE) {
@@ -422,6 +509,17 @@ bool tex_sub_image_2d(int level, int xoff, int yoff, int w, int h, u32 format, u
   TexObj* t = tex_by_gl(bound_texture(active_unit()));
   if (!t || level != 0 || !pixels) {
     return false;
+  }
+  std::vector<u32> expanded;
+  if (format == gl::RED && type == gl::UNSIGNED_BYTE && w > 0 && h > 0) {
+    // movie planes (MovieRenderer): a RED texel samples as (r, 0, 0, 1), like tex_image_2d
+    const u8* src = static_cast<const u8*>(pixels);
+    expanded.resize((size_t)w * h);
+    for (size_t i = 0; i < expanded.size(); i++) {
+      expanded[i] = (u32)src[i] | 0xff000000u;
+    }
+    pixels = expanded.data();
+    format = gl::RGBA;
   }
   if (format != gl::RGBA || (type != gl::UNSIGNED_BYTE && type != gl::UNSIGNED_INT_8_8_8_8_REV)) {
     ++g_bad_tex_format_count;
@@ -689,6 +787,9 @@ bool framebuffer_texture_2d(u32 target, u32 attachment, u32 tex_name, int level)
       g_pending_target.offscreen = true;
     }
     return tex_by_gl(tex_name) != nullptr;
+  }
+  if (tex_name != 0 && tex_name < kTexIdBase) {  // Jak X car paint, see pool_target
+    tex_name = pool_target(tex_name, 0, 0);
   }
   if (f->attached_tex != tex_name || f->level != (u32)level) {
     f->attached_tex = tex_name;

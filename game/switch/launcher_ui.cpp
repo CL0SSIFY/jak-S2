@@ -25,15 +25,15 @@ namespace launcher {
 namespace {
 
 // Layout (1920x1080). Tile size must match scripts/switch/gen_launcher_assets.py.
-constexpr int kTileW = 456, kTileH = 640;
-constexpr int kTileGap = 44, kTileY = 222;
+constexpr int kTileW = 408, kTileH = 572;
+constexpr int kTileGap = 40, kTileY = 250;
 constexpr int kTileX0 = (kScreenW - (kNumGames * kTileW + (kNumGames - 1) * kTileGap)) / 2;
 constexpr int kTileRadius = 12;
 constexpr int kMargin = 72;
 constexpr int kRingGap = 7, kRingWidth = 6, kRingRadius = kTileRadius + kRingGap + kRingWidth;
 constexpr int kShadow = 28;
 constexpr uint8_t kAccent[3] = {64, 196, 255};  // selection outline
-const char* const kGameIds[kNumGames] = {"jak1", "jak2", "jak3"};
+const char* const kGameIds[kNumGames] = {"jak1", "jak2", "jak3", "jakx"};
 
 struct Image {
   int w = 0, h = 0;
@@ -658,15 +658,19 @@ bool init(const char* covers_dir) {
   g.tile[0] = DEC(tile_jak1);
   g.tile[1] = DEC(tile_jak2);
   g.tile[2] = DEC(tile_jak3);
+  g.tile[3] = DEC(tile_jakx);
   g.title[0] = DEC(title_jak1);
   g.title[1] = DEC(title_jak2);
   g.title[2] = DEC(title_jak3);
+  g.title[3] = DEC(title_jakx);
   g.sub[0] = DEC(sub_jak1);
   g.sub[1] = DEC(sub_jak2);
   g.sub[2] = DEC(sub_jak3);
+  g.sub[3] = DEC(sub_jakx);
   g.loading[0] = DEC(loading_jak1);
   g.loading[1] = DEC(loading_jak2);
   g.loading[2] = DEC(loading_jak3);
+  g.loading[3] = DEC(loading_jakx);
   g.hints = DEC(hints);
   g.hints_mods = DEC(hints_mods);
   g.not_installed = DEC(not_installed);

@@ -17,7 +17,8 @@ struct VertParams {          // binding 7, vertex stage
 struct FragParams {          // binding 7, fragment stage
   float alpha_min;                 // @0
   float alpha_max;                 // @4
-  float pad0[2];                   // @8  std140: a vec4 starts on a 16-byte boundary
+  float fade_bias;                 // @8  shrub only (Jak X plant distance fade)
+  float fade_slope;                // @12
   math::Vector4f fog_color;        // @16
   int32_t gfx_hack_no_tex;         // @32
 };                                 // sizeof 36, ring alloc rounds to 0x100
@@ -65,8 +66,8 @@ inline void fill_frag(FragParams* out,
                       bool hack_no_tex) {
   out->alpha_min = alpha_min;
   out->alpha_max = alpha_max;
-  out->pad0[0] = 0.f;
-  out->pad0[1] = 0.f;
+  out->fade_bias = 0.f;
+  out->fade_slope = 0.f;
   out->fog_color[0] = fog_rgb[0] / 255.f;
   out->fog_color[1] = fog_rgb[1] / 255.f;
   out->fog_color[2] = fog_rgb[2] / 255.f;

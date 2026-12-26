@@ -20,6 +20,10 @@ layout(std140, binding = 7) uniform FragParams {
   float _pad_alpha_multiply_0;
   float _pad_alpha_multiply_1;
   float _pad_alpha_multiply_2;
+  float alpha_ref;
+  float _pad_alpha_ref_0;
+  float _pad_alpha_ref_1;
+  float _pad_alpha_ref_2;
   float minimum;
   float _pad_minimum_0;
   float _pad_minimum_1;
@@ -35,6 +39,7 @@ layout(std140, binding = 7) uniform FragParams {
 };
 
 out vec4 color;
+
 
 
 
@@ -93,6 +98,9 @@ void main() {
     color = texelFetch(tex_T10, ivec2(int(tex_color.r * 255.f), 0), 0);
   } else {
     color = (rgba / 128.);
+  }
+  if (alpha_ref > 0. && color.a <= alpha_ref) {
+    discard;
   }
   if (set_alpha == 1) {
     color.a = 0.5;

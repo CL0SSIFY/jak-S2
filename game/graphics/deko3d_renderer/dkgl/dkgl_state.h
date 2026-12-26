@@ -22,8 +22,8 @@ constexpr u32 kMaxAttribs = 8;     // GL fixes locations 0..7 for the ocean attr
 // TODO #5: Merc2 adds a bone buffer + one buffer/VAO pair per blerc (MOD_VTX) draw
 // FIX 137 (AI-assisted, J14): raised with kMaxTextures -- jak3 registers 321 buckets
 // (vs jak2's ~300) and every renderer that draws owns a VAO + one or two VBOs.
-constexpr u32 kMaxBuffers = 1024;
-constexpr u32 kMaxVaos = 256;
+constexpr u32 kMaxBuffers = 8192;   // Jak X (AI-assisted): ~800 buckets, two viewports
+constexpr u32 kMaxVaos = 4096;
 // #19 (AI-assisted): the GL EyeRenderer alone needs 40 textures + 40 FBOs (20 eye pairs);
 // at 64 the table ran out and the late eyes got id 0 = black eyes on every character.
 // FIX 137 (AI-assisted, J14): the 2026-11-19 jak3 probe run proved 256 was too small:
@@ -34,7 +34,7 @@ constexpr u32 kMaxVaos = 256;
 // "blit bad ~1.8/frame" family), all 40 eye GPU textures were 0 ("no image for any
 // slot"), and the texanim composite targets were 0 (notex, bucket 1001). 1024 covers
 // the pool + every renderer + runtime churn for all three games.
-constexpr u32 kMaxTextures = 1024;  // dkgl-created (glGenTextures) objects
+constexpr u32 kMaxTextures = 4096;  // dkgl-created (glGenTextures) objects
 // FIX 137 (AI-assisted, J14): every texanim GPU-texture VRAM entry owns an FBO
 // (FramebufferTexturePair ctor), and the jak3 title screen alone reaches FBO id 166.
 constexpr u32 kMaxFbos = 512;
@@ -58,6 +58,11 @@ struct Emitter {
   virtual void set_depth(const DkDepthStencilState& st) = 0;
   virtual void set_blend(const DkBlendState& st) = 0;
   virtual void set_viewport(const DkViewport& vp) = 0;
+  // Jak X split screen (AI-assisted): GL scissor box, asked for before every draw. The emitter
+  // only emits it when it differs from what the current target binding left behind.
+  virtual void set_scissor(bool enable, int x, int y, int w, int h) {
+    (void)enable, (void)x, (void)y, (void)w, (void)h;
+  }
   // dkgl review (AI-assisted): one DkVtxBufferState per DISTINCT vertex buffer of the VAO
   // (OceanTexture_PC draws from a static position VBO + a dynamic data VBO at once);
   // attribs[i].buffer indexes bufs/buf_gpu/buf_bytes.
@@ -196,8 +201,9 @@ struct ShadowState {
   u32 stencil_ref = 0, stencil_func_mask = 0xFF, stencil_write_mask = 0xFF;
   u32 stencil_sfail = 0x1E00, stencil_dpfail = 0x1E00, stencil_dppass = 0x1E00;  // GL_KEEP
   u32 color_mask = 0xF;  // bit0 R, bit1 G, bit2 B, bit3 A (== DkColorMask_*)
-  // scissor is NOT supported by the ocean surface; enable/glIsEnabled(GL_SCISSOR_TEST)
-  // sets a counter instead (T104b) and the draw path logs first use.
+  // Jak X split screen (AI-assisted): VisDataHandler::select_viewport
+  bool scissor_test = false;
+  int sc_x = 0, sc_y = 0, sc_w = 0, sc_h = 0;
 };
 
 // ---- core entry points (implemented across T104b/T105/T106) ------------------
@@ -211,6 +217,7 @@ void blend_equation(u32 mode);
 void depth_mask(bool flag);
 void depth_func(u32 func);
 void viewport(int x, int y, int w, int h);
+void scissor(int x, int y, int w, int h);
 void clear_color(float r, float g, float b, float a);
 void clear_stencil(int s);  // §7.2 phase 2: glClearStencil value (GL default 0)
 void clear(u32 mask);  // recorded; emitted at draw time (T106)
@@ -257,6 +264,12 @@ void set_drop_dk_images(bool on);
 void active_texture(u32 unit_enum);
 void bind_texture(u32 name);
 void tex_parameteri(u32 pname, u32 param);
+// Jak X (AI-assisted): with no_multidraw, Shrub still uploads a STATIC_DRAW copy of every index
+// list at each level load and never draws it. On = in-frame static index uploads store nothing
+// (persistent storage is never freed); a draw that did use one is skipped and counted.
+void set_drop_static_indices(bool on);
+// Jak X car paint (AI-assisted): size of the texture bound to the active unit (width/height)
+void get_tex_level_parameteriv(int level, u32 pname, int* out);
 // GL sampler objects (background_common.cpp binds one per draw mode: wrap S/T + filter).
 // A sampler bound to a unit overrides that unit's texture params, like GL.
 void gen_samplers(int n, u32* out);
@@ -342,6 +355,7 @@ void draw_elements(u32 mode, int count, u32 type, const void* indices);
 
 // ---- lifecycle ---------------------------------------------------------------
 void set_int_attrib_draws(bool on);  // GL_INT draws (TextureAnimator) on/off
+void set_direct_simple(bool on);      // Jak X: next DirectRenderer draws can use the short shader
 void set_emitter(Emitter* e);   // null = shadow-only (host tests)
 void frame_begin();             // reset per-frame bookkeeping, keep objects
 void frame_end();               // dkgl review: glBufferData is persistent until the next frame_begin

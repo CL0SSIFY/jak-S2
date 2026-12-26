@@ -31,6 +31,7 @@
 #include "common/versions/versions.h"  // game_version_names (per-game flag paths)
 
 #include "game/graphics/deko3d_renderer/EyeDk.h"  // #19: dkeye::eye_tex_id for Merc2
+#include "game/graphics/deko3d_renderer/SpriteDk.h"  // Jak X: low-res particle layer
 #include "game/graphics/deko3d_renderer/dk_texture_gpu.h"
 #include "game/graphics/deko3d_renderer/dkgl/dkgl_gl_enums.h"
 #include "game/graphics/deko3d_renderer/dkgl/dkgl_state.h"
@@ -38,6 +39,7 @@
 #include "game/graphics/opengl_renderer/BucketRenderer.h"
 #include "game/graphics/opengl_renderer/buckets.h"  // jak2::BucketId (§7.2 phase 1)
 #include "game/graphics/opengl_renderer/DepthCue.h"
+#include "game/graphics/opengl_renderer/MovieRenderer.h"  // Jak X movies
 #include "game/graphics/opengl_renderer/DirectRenderer.h"  // jak2 sky-draw / screen-filter / debug2
 #include "game/graphics/opengl_renderer/ProgressRenderer.h"  // jak2 progress 320 (loading bars + minimap)
 #include "game/graphics/opengl_renderer/Shader.h"
@@ -53,7 +55,11 @@
 #include "game/graphics/opengl_renderer/foreground/Merc2BucketRenderer.h"
 #include "game/graphics/opengl_renderer/TextureAnimator.h"  // T125: jak2 skull gems via dkgl
 #include "game/graphics/opengl_renderer/background/TFragment.h"  // §7.0 D: tfrag water
+#include "game/graphics/opengl_renderer/background/Shrub.h"  // Jak X
 #include "game/graphics/opengl_renderer/background/Tie3.h"  // §7.0 E: tie trans/water cats
+#include "game/graphics/opengl_renderer/SkyViewportRenderer.h"  // Jak X
+#include "game/graphics/opengl_renderer/VisDataHandler.h"       // Jak X
+#include "game/graphics/opengl_renderer/sprite/Sprite3.h"       // Jak X
 #include "game/graphics/opengl_renderer/sprite/GlowRenderer.h"  // T126: jak2 glows via dkgl
 #include "game/graphics/opengl_renderer/dma_helpers.h"  // T127: distort unpack_to_* helpers
 #include "game/graphics/opengl_renderer/loader/GpuBufferPool.h"
@@ -63,6 +69,7 @@
 #include "game/graphics/pipelines/dk_device.h"
 #include "game/graphics/pipelines/dk_device_internal.h"
 #include "game/graphics/texture/TexturePool.h"
+#include "game/kernel/common/kmachine.h"  // offset_of_s7 (Jak X)
 #include "game/runtime.h"
 
 extern float g_shadow2_darken_scale;  // Shadow2.cpp (gk_dkgl_darkshadow.txt)
@@ -73,6 +80,8 @@ extern float g_shadow2_darken_scale;  // Shadow2.cpp (gk_dkgl_darkshadow.txt)
 #include "dksh/dkgl_direct_basic_frag_dksh.h"  // far ocean (GL DirectRenderer)
 #include "dksh/dkgl_direct_basic_textured_frag_dksh.h"
 #include "dksh/dkgl_direct_basic_textured_fast_frag_dksh.h"  // sky perf: no discard
+#include "dksh/dkgl_direct_basic_textured_simple_frag_dksh.h"
+#include "dksh/dkgl_direct_basic_textured_simple_fast_frag_dksh.h"
 #include "dksh/dkgl_direct_basic_textured_vert_dksh.h"
 #include "dksh/dkgl_direct_basic_vert_dksh.h"
 #include "dksh/dkgl_emerc_frag_dksh.h"  // TODO #5: merc envmap shine
@@ -121,6 +130,19 @@ extern float g_shadow2_darken_scale;  // Shadow2.cpp (gk_dkgl_darkshadow.txt)
 #include "dksh/dkgl_simple_texture_vert_dksh.h"  // effects (zoom-blur / color filter)
 #include "dksh/dkgl_slow_time_frag_dksh.h"  // FIX 138: SlowTimeEffect (jak3 slow-time)
 #include "dksh/dkgl_slow_time_vert_dksh.h"
+// Jak X (AI-assisted)
+#include "dksh/dkgl_shrub_frag_dksh.h"
+#include "dksh/dkgl_shrub_vert_dksh.h"
+#include "dksh/dkgl_tie_wind_frag_dksh.h"
+#include "dksh/dkgl_tie_wind_vert_dksh.h"
+#include "dksh/dkgl_sprite3_3d_frag_dksh.h"
+#include "dksh/dkgl_sprite3_3d_vert_dksh.h"
+#include "dksh/dkgl_car_texture_layer_frag_dksh.h"
+#include "dksh/dkgl_car_texture_layer_vert_dksh.h"
+#include "dksh/dkgl_motion_blur_frag_dksh.h"
+#include "dksh/dkgl_motion_blur_vert_dksh.h"
+#include "dksh/dkgl_movie_yuv_frag_dksh.h"
+#include "dksh/dkgl_movie_yuv_vert_dksh.h"
 // jak2 screen constants (HEIGHT_SCALE 0.5, SCISSOR_HEIGHT 416), see game/CMakeLists.txt
 #include "dksh/dkgl_direct_basic_textured_vert_jak2_dksh.h"
 #include "dksh/dkgl_direct_basic_vert_jak2_dksh.h"
@@ -137,6 +159,9 @@ extern float g_shadow2_darken_scale;  // Shadow2.cpp (gk_dkgl_darkshadow.txt)
 #include "dksh/dkgl_tfrag3_vert_jak2_dksh.h"  // §7.0 D: tfrag water vert HEIGHT_SCALE 0.5
 #include "dksh/dkgl_etie_vert_jak2_dksh.h"  // §7.0 E: tie envmap vert HEIGHT_SCALE 0.5
 #include "dksh/dkgl_etie_base_vert_jak2_dksh.h"  // §7.0 E: tie envmap base vert
+#include "dksh/dkgl_shrub_vert_jak2_dksh.h"  // Jak X
+#include "dksh/dkgl_tie_wind_vert_jak2_dksh.h"  // Jak X
+#include "dksh/dkgl_sprite3_3d_vert_jak2_dksh.h"  // Jak X
 
 #include "game/switch/run_log.h"
 
@@ -156,15 +181,21 @@ namespace {
 // region (init-time glBufferData). A slot is rewritten kSlots captures later and only after
 // the fence signalled by the last frame that called its lists (record_bucket).
 constexpr u32 kSlots = 3;
-constexpr u32 kCmdBytes = 512 * 1024;
-constexpr u32 kCmdSpareBytes = 256 * 1024;   // handed to deko3d if a slot's command memory fills
-constexpr u32 kDataBytes = 8 * 1024 * 1024;  // ocean + Generic2 (T111) re-upload per bucket
+// Per-game sizes (set once in init, before the memblock exists): Jak X runs its whole world
+// through dkgl, twice in split screen, so it gets bigger slots (AI-assisted).
+u32 s_cmd_bytes = 512 * 1024;
+u32 s_cmd_spare_bytes = 256 * 1024;   // handed to deko3d if a slot's command memory fills
+u32 s_data_bytes = 8 * 1024 * 1024;  // ocean + Generic2 (T111) re-upload per bucket
 // one <=512 B slice per draw; #19: 1.5 MB = ocean (~190 KB) + ~2400 merc draws
-constexpr u32 kUboBytes = 1536 * 1024;
-constexpr u32 kSlotBytes = kCmdBytes + kCmdSpareBytes + kDataBytes + kUboBytes;
-constexpr u32 kPersistBytes = 2 * 1024 * 1024;
-constexpr u32 kMemBytes = kSlots * kSlotBytes + kPersistBytes;
-constexpr u32 kCodeBytes = 64 * 1024;
+u32 s_ubo_bytes = 1536 * 1024;
+u32 s_persist_bytes = 2 * 1024 * 1024;
+u32 slot_bytes() {
+  return s_cmd_bytes + s_cmd_spare_bytes + s_data_bytes + s_ubo_bytes;
+}
+u32 mem_bytes() {
+  return kSlots * slot_bytes() + s_persist_bytes;
+}
+constexpr u32 kCodeBytes = 256 * 1024;
 constexpr u32 kTexImages = 4096;  // FIX 119: matches dkdev kMaxTexImages (store slots, dktexgpu descriptor slots)
 
 struct Ring {
@@ -249,6 +280,8 @@ struct Segment {
   // T129a (AI-assisted): glGenerateMipmap -- level L-1 -> L blits inside blit_dst_tex.
   // blit_src holds the level-0 rect; the replay halves it per level.
   u32 blit_mips = 0;
+  // Jak X (AI-assisted): 1 = start the low-res particle layer, 2 = blend it over the frame
+  u32 particle_layer = 0;
 };
 struct BucketLists {
   std::vector<Segment> segs;
@@ -498,17 +531,27 @@ constexpr int kJak3TableMax = kJak3Count + kJak3EyeTexCount + kJak3TieExtra + kJ
 // FIX 138: +1 for kCopyBackList (a dkgl side list, not a GOAL bucket -- census counts
 // the blackout/texanim/glow/distort side lists the same way).
 static_assert(kJak3TableMax == 322, "jak3-bucket-census.md section 3");
-constexpr int kMaxBuckets = kJak1Count > kJak2TableMax
+// Jak X (AI-assisted): dense, every GOAL bucket id + the blackout and copy-back lists, so the
+// table index IS the bucket id.
+constexpr int kJakXBuckets = (int)jakx::BucketId::MAX_BUCKETS;
+constexpr int kJakXTableMax = kJakXBuckets + 2;
+static_assert(kJakXBuckets < 1000, "the pseudo list ids start at 1000");
+constexpr int kOldMaxBuckets = kJak1Count > kJak2TableMax
                                ? (kJak1Count > kJak3TableMax ? kJak1Count : kJak3TableMax)
                                : (kJak2TableMax > kJak3TableMax ? kJak2TableMax : kJak3TableMax);
 int s_jak2_ids[kJak2TableMax];
 int s_jak3_ids[kJak3TableMax];
+constexpr int kMaxBuckets = kOldMaxBuckets > kJakXTableMax ? kOldMaxBuckets : kJakXTableMax;
+int s_jakx_ids[kJakXTableMax];
 // The active table (selected in init; defaults to jak1 so the file is safe pre-init).
 const int* s_bucket_ids = kJak1Buckets;
 int s_bucket_count = kJak1Count;
 BucketLists s_lists[kMaxBuckets];
 bool s_eye_list[kMaxBuckets] = {};  // lists that write eye textures (barrier before merc)
 int list_index(int bucket) {
+  if (bucket >= 0 && bucket < s_bucket_count && s_bucket_ids[bucket] == bucket) {
+    return bucket;  // Jak X's dense table: no 800-entry search per bucket
+  }
   for (int i = 0; i < s_bucket_count; ++i) {
     if (s_bucket_ids[i] == bucket) {
       return i;
@@ -575,15 +618,15 @@ bool ring_take(Ring& r, u32 bytes, u32 align, void** cpu, u64* gpu) {
 // loses the rest of the ocean).
 void cmd_add_mem(void*, DkCmdBuf cb, size_t min_size) {
   s_cmd_overflows++;
-  if (!s_spare_used && min_size <= kCmdSpareBytes) {
+  if (!s_spare_used && min_size <= s_cmd_spare_bytes) {
     s_spare_used = true;
-    dkCmdBufAddMemory(cb, s_mem, s_slot * kSlotBytes + kCmdBytes, kCmdSpareBytes);
+    dkCmdBufAddMemory(cb, s_mem, s_slot * slot_bytes() + s_cmd_bytes, s_cmd_spare_bytes);
     return;
   }
   // No memory left: give it the spare again would corrupt the lists. Log; the caller
   // notices s_cmd_overflows and drops this frame's lists.
   switch_run_logf("[dkgl] command memory exhausted (need %u B)", (unsigned)min_size);
-  dkCmdBufAddMemory(cb, s_mem, s_slot * kSlotBytes + kCmdBytes, kCmdSpareBytes);
+  dkCmdBufAddMemory(cb, s_mem, s_slot * slot_bytes() + s_cmd_bytes, s_cmd_spare_bytes);
 }
 
 // ---- shaders: own code memblock, same .dksh layout as dk_device.cpp load_shader --------
@@ -666,6 +709,13 @@ ProgramShaders s_programs[] = {
     {"direct_basic_textured_fast", dkgl_direct_basic_textured_vert_dksh,
      dkgl_direct_basic_textured_vert_dksh_size, dkgl_direct_basic_textured_fast_frag_dksh,
      dkgl_direct_basic_textured_fast_frag_dksh_size, {}, {}, false},
+    // Jak X HUD + sky (AI-assisted): see the .glsl headers
+    {"direct_basic_textured_simple", dkgl_direct_basic_textured_vert_dksh,
+     dkgl_direct_basic_textured_vert_dksh_size, dkgl_direct_basic_textured_simple_frag_dksh,
+     dkgl_direct_basic_textured_simple_frag_dksh_size, {}, {}, false},
+    {"direct_basic_textured_simple_fast", dkgl_direct_basic_textured_vert_dksh,
+     dkgl_direct_basic_textured_vert_dksh_size, dkgl_direct_basic_textured_simple_fast_frag_dksh,
+     dkgl_direct_basic_textured_simple_fast_frag_dksh_size, {}, {}, false},
     {"solid_color", dkgl_solid_color_vert_dksh, dkgl_solid_color_vert_dksh_size,
      dkgl_solid_color_frag_dksh, dkgl_solid_color_frag_dksh_size, {}, {}, false},  // blackout
     {"emerc", dkgl_emerc_vert_dksh, dkgl_emerc_vert_dksh_size, dkgl_emerc_frag_dksh,
@@ -713,6 +763,19 @@ ProgramShaders s_programs[] = {
      dkgl_simple_texture_frag_dksh, dkgl_simple_texture_frag_dksh_size, {}, {}, false},
     {"slow_time", dkgl_slow_time_vert_dksh, dkgl_slow_time_vert_dksh_size,
      dkgl_slow_time_frag_dksh, dkgl_slow_time_frag_dksh_size, {}, {}, false},
+    // Jak X (AI-assisted): shrubs, wind trees, all sprites, car paint layers, speed blur
+    {"shrub", dkgl_shrub_vert_dksh, dkgl_shrub_vert_dksh_size,
+     dkgl_shrub_frag_dksh, dkgl_shrub_frag_dksh_size, {}, {}, false},
+    {"tie_wind", dkgl_tie_wind_vert_dksh, dkgl_tie_wind_vert_dksh_size,
+     dkgl_tie_wind_frag_dksh, dkgl_tie_wind_frag_dksh_size, {}, {}, false},
+    {"sprite3_3d", dkgl_sprite3_3d_vert_dksh, dkgl_sprite3_3d_vert_dksh_size,
+     dkgl_sprite3_3d_frag_dksh, dkgl_sprite3_3d_frag_dksh_size, {}, {}, false},
+    {"car_texture_layer", dkgl_car_texture_layer_vert_dksh, dkgl_car_texture_layer_vert_dksh_size,
+     dkgl_car_texture_layer_frag_dksh, dkgl_car_texture_layer_frag_dksh_size, {}, {}, false},
+    {"motion_blur", dkgl_motion_blur_vert_dksh, dkgl_motion_blur_vert_dksh_size,
+     dkgl_motion_blur_frag_dksh, dkgl_motion_blur_frag_dksh_size, {}, {}, false},
+    {"movie_yuv", dkgl_movie_yuv_vert_dksh, dkgl_movie_yuv_vert_dksh_size,
+     dkgl_movie_yuv_frag_dksh, dkgl_movie_yuv_frag_dksh_size, {}, {}, false},
 };
 
 // Vertex shaders whose y-scale differs per game: the jak2 build replaces the jak1 blob.
@@ -731,6 +794,10 @@ const Jak2Vert kJak2Verts[] = {
      dkgl_direct_basic_textured_vert_jak2_dksh_size},
     {"direct_basic_textured_fast", dkgl_direct_basic_textured_vert_jak2_dksh,
      dkgl_direct_basic_textured_vert_jak2_dksh_size},
+    {"direct_basic_textured_simple", dkgl_direct_basic_textured_vert_jak2_dksh,
+     dkgl_direct_basic_textured_vert_jak2_dksh_size},
+    {"direct_basic_textured_simple_fast", dkgl_direct_basic_textured_vert_jak2_dksh,
+     dkgl_direct_basic_textured_vert_jak2_dksh_size},
     {"emerc", dkgl_emerc_vert_jak2_dksh, dkgl_emerc_vert_jak2_dksh_size},
     {"merc2", dkgl_merc2_vert_jak2_dksh, dkgl_merc2_vert_jak2_dksh_size},
     {"glow_depth_copy", dkgl_glow_depth_copy_vert_jak2_dksh,
@@ -741,6 +808,9 @@ const Jak2Vert kJak2Verts[] = {
     {"tfrag3", dkgl_tfrag3_vert_jak2_dksh, dkgl_tfrag3_vert_jak2_dksh_size},  // §7.0 D
     {"etie", dkgl_etie_vert_jak2_dksh, dkgl_etie_vert_jak2_dksh_size},  // §7.0 E
     {"etie_base", dkgl_etie_base_vert_jak2_dksh, dkgl_etie_base_vert_jak2_dksh_size},  // §7.0 E
+    {"shrub", dkgl_shrub_vert_jak2_dksh, dkgl_shrub_vert_jak2_dksh_size},  // Jak X
+    {"tie_wind", dkgl_tie_wind_vert_jak2_dksh, dkgl_tie_wind_vert_jak2_dksh_size},  // Jak X
+    {"sprite3_3d", dkgl_sprite3_3d_vert_jak2_dksh, dkgl_sprite3_3d_vert_jak2_dksh_size},  // Jak X
 };
 
 // T127: sprite_distort.frag also differs per game (SCISSOR_HEIGHT), so the frag blob is
@@ -807,9 +877,18 @@ void emit_fixed_state(DkCmdBuf cb) {
   dkCmdBufBindMultisampleState(cb, &ms);
 }
 
+// Jak X split screen (AI-assisted): the scissor box the recorded lists have in effect.
+DkScissor s_scissor_now = {0, 0, 0, 0};
+// Jak X low-res particles (AI-assisted): the lists being recorded draw into the small layer.
+bool s_in_layer = false;
+int s_layer_w = 0, s_layer_h = 0;
+
 void open_segment(bool frame_target) {
   s_seg_open = true;
   s_seg_frame = frame_target;
+  if (frame_target) {  // record_bucket re-binds the frame target, which sets the full box
+    s_scissor_now = {0, 0, (uint32_t)s_fb_w, (uint32_t)s_fb_h};
+  }
   emit_fixed_state(s_cb);
 }
 
@@ -824,6 +903,100 @@ void close_segment() {
   s_seg_open = false;
 }
 
+// ---- draw probe ------------------------------------------------------------------------
+// Jak X on the Switch 1 (AI-assisted): once every 3 s, one frame gets a GPU timestamp after every
+// draw of ONE part (HUD, particles, blur, sky, ocean, reflection in turn), so the log can say which
+// draws cost the time. Off: switch/jakx/gk_nogpuprof.txt.
+constexpr int kProbeDraws = 400;
+constexpr u32 kProbeEvery = 180;  // frames
+struct DrawProbe {
+  DkMemBlock mem = nullptr;
+  bool on = false;
+  bool armed = false;    // the frame being captured is a probe frame
+  bool pending = false;  // recorded, waiting for its slot's fence
+  u32 slot = 0;
+  u32 turn = 0;
+  int bucket = -1;
+  int n = 0;  // draws recorded
+  const char* cur_prog = "?";
+  u32 cur_tex = 0;
+  DkBlendFactor cur_dst = DkBlendFactor_Zero;
+  u8 cur_depth = 0;  // bit 0 test, bit 1 write
+  struct Info {
+    const char* prog;
+    u32 tex, count;
+    DkBlendFactor dst;
+    u8 depth;
+  } info[kProbeDraws];
+};
+DrawProbe s_probe;
+
+void probe_mark(int i) {
+  dkCmdBufReportCounter(s_cb, DkCounter_Timestamp, dkMemBlockGetGpuAddr(s_probe.mem) + i * 16);
+}
+
+void probe_draw_begin() {
+  if (s_probe.armed && s_cur_bucket == s_probe.bucket && s_probe.n == 0) {
+    probe_mark(0);
+  }
+}
+
+void probe_draw_end(u32 count) {
+  if (s_probe.armed && s_cur_bucket == s_probe.bucket && s_probe.n < kProbeDraws) {
+    s_probe.info[s_probe.n++] = {s_probe.cur_prog, s_probe.cur_tex, count, s_probe.cur_dst,
+                                 s_probe.cur_depth};
+    probe_mark(s_probe.n);
+  }
+}
+
+void probe_report() {
+  const u64* r = (const u64*)dkMemBlockGetCpuAddr(s_probe.mem);
+  static float ms[kProbeDraws];
+  static int order[kProbeDraws];
+  float all = 0;
+  int big = 0;
+  for (int i = 0; i < s_probe.n; i++) {
+    const u64 a = r[i * 2 + 1], b = r[(i + 1) * 2 + 1];
+    ms[i] = b > a ? (float)((double)dkTimestampToNs(b - a) / 1.0e6) : 0.f;
+    order[i] = i;
+    all += ms[i];
+    big += ms[i] > 0.05f ? 1 : 0;
+  }
+  const int top = std::min(12, s_probe.n);
+  std::partial_sort(order, order + top, order + s_probe.n, [](int x, int y) { return ms[x] > ms[y]; });
+  switch_run_logf("[dk] draw probe b%d: %d draws %.2f ms, %d over 0.05 ms", s_probe.bucket,
+                  s_probe.n, all, big);
+  for (int k = 0; k < top; k++) {
+    const auto& d = s_probe.info[order[k]];
+    switch_run_logf("[dk] draw probe b%d #%d %.3f ms %s tex %u verts %u dst %d depth %d",
+                    s_probe.bucket, order[k], ms[order[k]], d.prog, d.tex, d.count, (int)d.dst,
+                    (int)d.depth);
+  }
+}
+
+// Start of a capture: this slot's previous frame is finished on the GPU.
+void probe_frame() {
+  if (!s_probe.on) {
+    return;
+  }
+  if (s_probe.pending && s_probe.slot == s_slot) {
+    if (s_probe.n > 0) {
+      probe_report();
+    }
+    s_probe.pending = false;
+  }
+  s_probe.armed = false;
+  if (!s_probe.pending && s_captures % kProbeEvery == 0) {
+    static constexpr int kParts[] = {787, 769, 784, 787, 5, 690, 405};
+    s_probe.bucket = kParts[s_probe.turn++ % std::size(kParts)];
+    s_probe.n = 0;
+    s_probe.slot = s_slot;
+    s_probe.armed = true;
+    s_probe.pending = true;
+    memset(dkMemBlockGetCpuAddr(s_probe.mem), 0, (kProbeDraws + 1) * 16);
+  }
+}
+
 // ---- the Switch emitter --------------------------------------------------------------
 class SwitchEmitter final : public Emitter {
  public:
@@ -836,21 +1009,58 @@ class SwitchEmitter final : public Emitter {
       return;  // unknown programs are inert upstream; nothing to bind
     }
     DkShader const* sh[] = {&p->vsh, &p->fsh};
+    s_probe.cur_prog = p->name;
     dkCmdBufBindShaders(s_cb, DkStageFlag_GraphicsMask, sh, 2);
   }
   void set_depth(const DkDepthStencilState& st) override {
+    s_probe.cur_depth = (u8)(st.depthTestEnable | st.depthWriteEnable << 1);
     if (s_recording) {
       dkCmdBufBindDepthStencilState(s_cb, &st);
     }
   }
   void set_blend(const DkBlendState& st) override {
+    s_probe.cur_dst = st.dstColorBlendFactor;
+    if (s_recording && s_in_layer) {
+      // the layer's alpha = how much of the frame shows through (dksprite lowres_blend)
+      DkBlendState layer = st;
+      const bool cover = st.dstColorBlendFactor == DkBlendFactor_InvSrcAlpha;
+      layer.alphaBlendOp = DkBlendOp_Add;
+      layer.srcAlphaBlendFactor = DkBlendFactor_Zero;
+      layer.dstAlphaBlendFactor = cover ? DkBlendFactor_InvSrcAlpha : DkBlendFactor_One;
+      dkCmdBufBindBlendStates(s_cb, 0, &layer, 1);
+      return;
+    }
     if (s_recording) {
       dkCmdBufBindBlendStates(s_cb, 0, &st, 1);
     }
   }
   void set_viewport(const DkViewport& vp) override {
+    if (s_recording && s_in_layer) {
+      const float sx = (float)s_layer_w / (float)s_fb_w, sy = (float)s_layer_h / (float)s_fb_h;
+      const DkViewport small = {vp.x * sx,      vp.y * sy, vp.width * sx,
+                                vp.height * sy, vp.near,   vp.far};
+      dkCmdBufSetViewports(s_cb, 0, &small, 1);
+      return;
+    }
     if (s_recording) {
       dkCmdBufSetViewports(s_cb, 0, &vp, 1);
+    }
+  }
+  void set_scissor(bool enable, int x, int y, int w, int h) override {
+    if (!s_recording || s_in_layer) {
+      return;  // the layer is only used without scissor; layer_begin set the full box
+    }
+    DkScissor sc = m_offscreen ? DkScissor{0, 0, 4096, 4096}
+                               : DkScissor{0, 0, (uint32_t)s_fb_w, (uint32_t)s_fb_h};
+    if (enable) {
+      const int x0 = std::clamp(x, 0, (int)sc.width), y0 = std::clamp(y, 0, (int)sc.height);
+      const int x1 = std::clamp(x + w, x0, (int)sc.width);
+      const int y1 = std::clamp(y + h, y0, (int)sc.height);
+      sc = {(uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0)};
+    }
+    if (memcmp(&sc, &s_scissor_now, sizeof(sc)) != 0) {
+      dkCmdBufSetScissors(s_cb, 0, &sc, 1);
+      s_scissor_now = sc;
     }
   }
   void set_vtx_format(const DkVtxAttribState* attribs, u32 n_attribs, const DkVtxBufferState* bufs,
@@ -880,6 +1090,9 @@ class SwitchEmitter final : public Emitter {
       return;
     }
     const u32 image = dk_tex_id ? dktexgpu::slot_of(dk_tex_id) : 0;
+    if (binding == 0) {
+      s_probe.cur_tex = dk_tex_id;
+    }
     const DkResHandle h = dkMakeTextureHandle(image, dkdev::dkgl_sampler_slot(combo));
     dkCmdBufBindTexture(s_cb, DkStage_Fragment, binding, h);
     // T126: glow_draw.vert samples tex_T1 (the probe result) in the VERTEX shader
@@ -930,7 +1143,8 @@ class SwitchEmitter final : public Emitter {
     seg.blit_prev =
         jak2_menu_capture ||
         (s_bucket_ids == s_jak3_ids &&
-         s_bucket_ids[s_cur_bucket] == (int)jak3::BucketId::BLIT_START);
+         s_bucket_ids[s_cur_bucket] == (int)jak3::BucketId::BLIT_START) ||
+        (s_bucket_ids == s_jakx_ids && s_cur_bucket == (int)jakx::BucketId::BLIT);
     if (seg.blit_prev) {  // FIX 148: jak3's BLIT_START capture is its menu entry too
       // FIX 135: this is the fx-copy-buf menu-entry capture; the same frame's sky bucket
       // must run full-res (see the s_sky_menu_entry comment near the top).
@@ -1035,6 +1249,7 @@ class SwitchEmitter final : public Emitter {
     dkCmdBufBindRenderTarget(s_cb, &view, dimg ? &dview : nullptr);
     DkScissor sc = {0, 0, 4096, 4096};  // the target clips; GL has no scissor here
     dkCmdBufSetScissors(s_cb, 0, &sc, 1);
+    s_scissor_now = sc;
     m_offscreen = true;
   }
   void clear(bool color, bool depth, bool stencil, u8 stencil_mask, u8 stencil_value,
@@ -1059,6 +1274,7 @@ class SwitchEmitter final : public Emitter {
       if (stencil && stencil_mask) {
         DkScissor sc = {0, 0, (uint32_t)s_fb_w, (uint32_t)s_fb_h};
         dkCmdBufSetScissors(s_cb, 0, &sc, 1);
+        s_scissor_now = sc;
         dkCmdBufClearDepthStencil(s_cb, false, 0.0f, stencil_mask, stencil_value);
       }
       return;
@@ -1096,7 +1312,9 @@ class SwitchEmitter final : public Emitter {
           s_census_idx_max[s_cur_bucket] = count;
         }
       }
+      probe_draw_begin();
       dkCmdBufDraw(s_cb, prim, count, 1, first, 0);
+      probe_draw_end(count);
     }
   }
   void draw_elements(DkPrimitive prim, u32 count, u32 index_offset_bytes) override {
@@ -1109,7 +1327,9 @@ class SwitchEmitter final : public Emitter {
         }
       }
       const u32 isz = m_idx_fmt == DkIdxFormat_Uint16 ? 2 : 4;
+      probe_draw_begin();
       dkCmdBufDrawIndexed(s_cb, prim, count, 1, index_offset_bytes / isz, 0, 0);
+      probe_draw_end(count);
     }
   }
 
@@ -1527,7 +1747,11 @@ bool sky_halfres_wants(int bucket) {
   const bool jak2_sky =
       g_game_version == GameVersion::Jak2 && bucket == (int)jak2::BucketId::SKY_DRAW;
   const bool jak3_sky = g_game_version == GameVersion::Jak3 && bucket == (int)jak3::BucketId::SKY;
-  if (!jak2_sky && !jak3_sky) {
+  // Jak X (AI-assisted): same sky, 5 of ~25 GPU ms. One view only: split screen draws the bucket
+  // once per view with its own viewport (bucket 2, which runs earlier, counted the views).
+  const bool jakx_sky = g_game_version == GameVersion::JakX &&
+                        bucket == (int)jakx::BucketId::SKY && s_srs && s_srs->num_viewports < 2;
+  if (!jak2_sky && !jak3_sky && !jakx_sky) {
     return false;
   }
   if (s_sky_fullres < 0) {
@@ -1758,6 +1982,25 @@ void log_bad_bucket(const void* data, int bucket, u32 slot, u32 off, u64 tag, co
   }
 }
 
+int8_t s_jakx_viewports[kJakXBuckets];  // filled by init_jakx, -1 = whole screen
+// FIX 185 (AI-assisted): jak2's tie TRANS / WATER category buckets have an empty chain by design:
+// Tie3AnotherCategory draws from its master's data. FIX 165 skipped them as empty, so jak2 lost
+// every semi-transparent TIE (the Drill Platform mesh floors, water shine). jak3 stays skipped:
+// the native TieDk draws those categories there.
+bool draws_without_dma(const BucketRenderer* r) {
+  if (g_game_version != GameVersion::Jak2) {
+    return false;
+  }
+  for (const auto& cat : s_tie_cats) {
+    for (const auto& tie : cat) {
+      if (tie.get() == r) {
+        return tie->has_draws(s_srs.get());
+      }
+    }
+  }
+  return false;
+}
+
 void run_bucket(BucketRenderer* r, const void* data, u32 buckets_base, int bucket, int list_idx) {
   s_cur_bucket = list_idx;
   s_lists[list_idx].segs.clear();
@@ -1778,7 +2021,9 @@ void run_bucket(BucketRenderer* r, const void* data, u32 buckets_base, int bucke
   const u32 slot165 = buckets_base + 16 * (u32)bucket;
   if (bucket < 1000 && !sky_halfres_wants(bucket) &&
       !(s_bucket_ids == s_jak3_ids && bucket == (int)jak3::BucketId::TEX_HUD_HUD_ALPHA) &&
-      bucket_chain_inert(data, slot165, slot165 + 16)) {
+      !(s_bucket_ids == s_jakx_ids && (bucket == (int)jakx::BucketId::TEX_HUD_HUD_ALPHA ||
+                                       bucket == (int)jakx::BucketId::BUCKET784)) &&
+      bucket_chain_inert(data, slot165, slot165 + 16) && !draws_without_dma(r)) {
     s_lists[list_idx].draws = 0;
     s_empty_skips++;
     s_cur_bucket = -1;
@@ -1806,8 +2051,9 @@ void run_bucket(BucketRenderer* r, const void* data, u32 buckets_base, int bucke
   // bakes it). s_sky_menu_entry -- set by this frame's bucket-3 fx-copy-buf
   // capture, which runs before the sky bucket -- plugs that hole: the entry
   // frame runs full-res too.
+  // Jak X never draws a menu picture in this bucket, so it needs no menu detection.
   const bool sky_menu =
-      sky_wants && (s_sky_prev_draws <= kSkyMenuDrawMax || s_sky_menu_entry);
+      sky_wants && g_game_version != GameVersion::JakX && (s_sky_prev_draws <= kSkyMenuDrawMax || s_sky_menu_entry);
   if (sky_menu) {
     s_sky_menu_frames++;
   }
@@ -1839,6 +2085,13 @@ void run_bucket(BucketRenderer* r, const void* data, u32 buckets_base, int bucke
       bind_framebuffer(0);
     }
     pending_target_consumed();
+  }
+  const bool is_jakx = s_bucket_ids == s_jakx_ids;
+  if (is_jakx) {
+    // dispatch_buckets_jakx: each bucket belongs to one viewport (-1 = the whole screen)
+    set_int_attrib_draws(true);  // every GL renderer draws as on PC here, no allow-list
+    disable(gl::SCISSOR_TEST);
+    s_srs->select_viewport(s_jakx_viewports[bucket]);
   }
   const u32 slot = buckets_base + 16 * (u32)bucket;
   s_srs->next_bucket = slot + 16;
@@ -1892,8 +2145,14 @@ void run_bucket(BucketRenderer* r, const void* data, u32 buckets_base, int bucke
   // open segment and before restore_bucket_end_state, so the recorded state is exactly the
   // state GL inherits. Gated on gk_dkgl_copyback.txt (the s_copyback_on one-shot check
   // happens in capture_begin, which always runs before this).
-  if (s_copyback_on && s_blit && s_bucket_ids == s_jak3_ids &&
-      bucket == (int)jak3::BucketId::TEX_HUD_HUD_ALPHA) {
+  if (is_jakx && bucket == (int)jakx::BucketId::BUCKET784) {
+    ProfilerNode node("motion-blur");
+    ScopedProfilerNode mbprof(&node);
+    s_blit->apply_motion_blur(s_srs.get(), mbprof);
+  }
+  if (s_copyback_on && s_blit &&
+      ((s_bucket_ids == s_jak3_ids && bucket == (int)jak3::BucketId::TEX_HUD_HUD_ALPHA) ||
+       (is_jakx && bucket == (int)jakx::BucketId::TEX_HUD_HUD_ALPHA))) {
     const BlitPendingInfo pi = s_blit->pending_effects();
     if (pi.color_filter) {
       static bool s_logged_cf = false;  // one-shot probe log (params for the HW readout)
@@ -1913,6 +2172,9 @@ void run_bucket(BucketRenderer* r, const void* data, u32 buckets_base, int bucke
   }
   s_lists[list_idx].draws = draw_count() - draws_before;
   s_win_draws[list_idx] += s_lists[list_idx].draws;  // Row I: per-window draw profile
+  if (is_jakx) {
+    disable(gl::SCISSOR_TEST);
+  }
   restore_bucket_end_state();  // T113: no colour mask / stencil leaks into native passes
   if (!bad_why && dma.current_tag_offset() != s_srs->next_bucket) {
     s_dma_mismatch++;  // OpenGLRenderer asserts here; dkgl only counts (logged per 10 s)
@@ -1961,6 +2223,35 @@ void run_blackout(float alp) {
 
 void note_sky_fold_draw() {
   s_sky_fold_draws++;
+}
+
+// Jak X (AI-assisted): Sprite3 draws a run of particles into dksprite's low-res layer.
+bool particle_layer_begin(float cover) {
+  if (!s_recording || s_cur_bucket < 0 || s_in_layer || bound_framebuffer() != 0 || !s_seg_frame ||
+      s_srs->num_viewports > 1 ||
+      !dksprite::layer_prepare(cover, s_fb_w, s_fb_h, &s_layer_w, &s_layer_h)) {
+    return false;
+  }
+  close_segment();
+  Segment seg;
+  seg.particle_layer = 1;
+  s_lists[s_cur_bucket].segs.push_back(seg);
+  s_in_layer = true;
+  begin_bucket();  // the layer's own passes changed the GPU state: emit all of it again
+  open_segment(false);
+  return true;
+}
+void particle_layer_end() {
+  if (!s_in_layer) {
+    return;
+  }
+  close_segment();
+  Segment seg;
+  seg.particle_layer = 2;
+  s_lists[s_cur_bucket].segs.push_back(seg);
+  s_in_layer = false;
+  begin_bucket();
+  open_segment(true);
 }
 
 void set_pmode_alp(float alp) {
@@ -2240,7 +2531,7 @@ bool init_jak2_foreground(TexturePool* pool, int loaded) {
   switch_run_logf(
       "[dkgl] jak2 init ok: programs=%d buckets=%d (merc2 x%d generic2 x%d + sky, ocean x2,"
       " effects, screen-filter) mem=%u KB persistent used=%u B",
-      loaded, s_bucket_count, mercs, generics, kMemBytes / 1024, s_persist.used);
+      loaded, s_bucket_count, mercs, generics, mem_bytes() / 1024, s_persist.used);
   return true;
 }
 
@@ -2497,7 +2788,7 @@ bool init_jak3_foreground(TexturePool* pool, int loaded) {
   switch_run_logf(
       "[dkgl] jak3 init ok: programs=%d buckets=%d (merc2 x%d generic2 x%d + sky,"
       " progress-hack, ocean x2, warp, blit, tfrag-w x%d) mem=%u KB persistent used=%u B",
-      loaded, s_bucket_count, mercs, generics, water_tfrags, kMemBytes / 1024, s_persist.used);
+      loaded, s_bucket_count, mercs, generics, water_tfrags, mem_bytes() / 1024, s_persist.used);
   return true;
 }
 
@@ -2804,6 +3095,248 @@ bool init_jak3(TexturePool* pool, Loader* loader, int loaded) {
   return init_jak3_foreground(pool, loaded);
 }
 
+// ---- Jak X (AI-assisted) ---------------------------------------------------------------------
+// OpenGLRenderer::init_bucket_renderers_jakx, same buckets and classes. There are no native
+// passes: split screen draws every world bucket once per viewport with its own camera and
+// scissor, which the native modules do not know, so the unchanged GL renderers draw all of it.
+// scripts/ai/check_jakx_buckets.py compares this table with the GL one.
+std::vector<std::unique_ptr<BucketRenderer>> s_jakx_renderers;
+std::unique_ptr<MovieRenderer> s_movie;
+std::unique_ptr<DirectRenderer> s_movie_captions;
+bool s_movie_frame = false;  // this capture is a movie picture, not a game chain
+
+// Buckets the native world renderers own on one-view frames (same set as jak3: the water tfrag
+// stays here). All first-viewport ids.
+bool s_jakx_native_world = false;
+bool s_jakx_native_frame = false;
+bool s_jakx_world_bucket[kJakXBuckets] = {};
+
+void mark_jakx_world_buckets() {
+  using B = jakx::BucketId;
+  const std::pair<B, B> kGroups[] = {
+      {B::TFRAG_L0_TFRAG_VP0, B::TFRAG_L1_TFRAG_VP0}, {B::TIE_L0_TFRAG_VP0, B::TIE_L1_TFRAG_VP0},
+      {B::ETIE_L0_TFRAG_VP0, B::ETIE_L1_TFRAG_VP0},   {B::SHRUB_L0_SHRUB_VP0, B::SHRUB_L1_SHRUB_VP0},
+      {B::TFRAG_L0_ALPHA_VP0, B::TFRAG_L1_ALPHA_VP0}, {B::TIE_L0_ALPHA_VP0, B::TIE_L1_ALPHA_VP0},
+      {B::ETIE_L0_ALPHA_VP0, B::ETIE_L1_ALPHA_VP0},   {B::TIE_L0_WATER_VP0, B::TIE_L1_WATER_VP0},
+      {B::ETIE_L0_WATER_VP0, B::ETIE_L1_WATER_VP0}};
+  for (const auto& g : kGroups) {
+    for (int i = 0; i < jakx::BACKGROUND_LEVEL_MAX; i++) {
+      s_jakx_world_bucket[(int)g.first + ((int)g.second - (int)g.first) * i] = true;
+    }
+  }
+}
+
+bool init_jakx(TexturePool* pool, Loader* loader, int loaded) {
+  using B = jakx::BucketId;
+  for (int i = 0; i < kJakXBuckets; i++) {
+    s_jakx_ids[i] = i;
+    s_jakx_viewports[i] = -1;
+  }
+  s_jakx_ids[kJakXBuckets] = kBlackoutList;
+  s_jakx_ids[kJakXBuckets + 1] = kCopyBackList;
+  s_bucket_ids = s_jakx_ids;
+  s_bucket_count = kJakXTableMax;
+
+  std::shared_ptr<TexturePool> pool_ref(pool, [](TexturePool*) {});
+  std::shared_ptr<Loader> loader_ref(loader, [](Loader*) {});
+  s_srs = std::make_unique<SharedRenderState>(pool_ref, loader_ref, g_game_version);
+  s_srs->no_multidraw = true;  // dkgl has no glMultiDrawElements
+  set_drop_static_indices(true);
+  set_drop_dk_images(true);  // repainted cars and resized copies free their old image
+  set_int_attrib_draws(true);
+  s_tex_anim =
+      std::make_unique<TextureAnimator>(s_srs->shaders, s_common_level, g_game_version);
+  std::shared_ptr<TextureAnimator> anim(s_tex_anim.get(), [](TextureAnimator*) {});
+  const std::vector<GLuint>* slots = s_tex_anim->slots();
+  s_merc2 = std::make_shared<Merc2>(s_srs->shaders, slots);
+  s_generic2 = std::make_shared<Generic2>(s_srs->shaders);
+  s_eyes = std::make_unique<EyeRenderer>("eyes", 0);
+  s_srs->eye_renderer = s_eyes.get();
+
+  int vp = -1;
+  auto add = [&](std::unique_ptr<BucketRenderer> r, int bucket) {
+    s_renderers[bucket] = r.get();
+    s_jakx_viewports[bucket] = (int8_t)vp;
+    s_jakx_renderers.push_back(std::move(r));
+  };
+  auto name = [&](const char* what, int level) {
+    return fmt::format("{}-l{}-vp{}", what, level, vp);
+  };
+  auto tex = [&](const char* what, int bucket, bool direct = false, bool cars = false) {
+    add(std::make_unique<TextureUploadHandler>(what, bucket, anim, direct, cars), bucket);
+    s_jakx_viewports[bucket] = -1;  // uploads always run for the whole screen
+    s_eye_list[bucket] = true;      // eye DMA rides the tex buckets
+  };
+  auto merc = [&](const char* what, int level, int bucket) {
+    add(std::make_unique<Merc2BucketRenderer>(name(what, level), bucket, s_merc2), bucket);
+  };
+  auto generic = [&](const char* what, int level, int bucket, Generic2::Mode mode) {
+    add(std::make_unique<Generic2BucketRenderer>(name(what, level), bucket, s_generic2, mode),
+        bucket);
+  };
+  auto direct = [&](const char* what, B bucket) {
+    add(std::make_unique<DirectRenderer>(what, (int)bucket, 0x8000), (int)bucket);
+  };
+  auto lvl = [](B a, B b, int i) { return (int)a + ((int)b - (int)a) * i; };
+  constexpr auto kNormal = Generic2::Mode::NORMAL;
+  constexpr auto kPrim = Generic2::Mode::PRIM;
+
+  s_blit = std::make_unique<BlitDisplays>("blit", (int)B::BLIT);  // also run after the buckets
+  s_blit->init_shaders(s_srs->shaders);
+  s_blit->init_textures(*pool, g_game_version);
+  s_renderers[(int)B::BLIT] = s_blit.get();
+  auto vis = std::make_unique<VisDataHandler>("vis", (int)B::BUCKET2);
+  s_srs->select_viewport = [v = vis.get()](int viewport) {
+    v->select_viewport(s_srs.get(), viewport);
+  };
+  add(std::move(vis), (int)B::BUCKET2);
+  tex("tex-lcom-sky-pre", (int)B::TEX_LCOM_SKY_PRE);
+  add(std::make_unique<SkyViewportRenderer>("sky", (int)B::SKY, 1024 * 8), (int)B::SKY);
+  add(std::make_unique<OceanMidAndFar>("ocean-mid-far", (int)B::OCEAN_MID_FAR),
+      (int)B::OCEAN_MID_FAR);
+
+#define VPB(n) (vp == 0 ? B::n##_VP0 : B::n##_VP1)
+#define LVL(n, group, i) lvl(VPB(n##_L0_##group), VPB(n##_L1_##group), i)
+  for (vp = 0; vp < 2; vp++) {
+    add(std::make_unique<OceanNear>(fmt::format("ocean-near-vp{}", vp), (int)VPB(OCEAN_NEAR)),
+        (int)VPB(OCEAN_NEAR));
+    for (int i = 0; i < jakx::BACKGROUND_LEVEL_MAX; i++) {
+      auto tfrag = [&](const char* what, int bucket, tfrag3::TFragmentTreeKind kind) {
+        add(std::make_unique<TFragment>(name(what, i), bucket, std::vector{kind}, false, i, slots),
+            bucket);
+      };
+      // tfrag
+      if (vp == 0) {
+        tex("tex-tfrag", lvl(B::TEX_L0_TFRAG, B::TEX_L1_TFRAG, i));
+      }
+      tfrag("tfrag-tfrag", LVL(TFRAG, TFRAG, i), tfrag3::TFragmentTreeKind::NORMAL);
+      auto tie_owned = std::make_unique<Tie3>(name("tie-tfrag", i), LVL(TIE, TFRAG, i), i, slots);
+      Tie3* tie = tie_owned.get();
+      add(std::move(tie_owned), LVL(TIE, TFRAG, i));
+      auto tie_cat = [&](const char* what, int bucket, tfrag3::TieCategory cat) {
+        add(std::make_unique<Tie3AnotherCategory>(name(what, i), bucket, tie, cat), bucket);
+      };
+      tie_cat("etie-tfrag", LVL(ETIE, TFRAG, i), tfrag3::TieCategory::NORMAL_ENVMAP);
+      merc("merc-tfrag", i, LVL(MERC, TFRAG, i));
+      generic("gmerc-tfrag", i, LVL(GMERC, TFRAG, i), kNormal);
+      generic("gmerc2-tfrag", i, LVL(GMERC2, TFRAG, i), kPrim);
+      // shrub
+      if (vp == 0) {
+        tex("tex-shrub", lvl(B::TEX_L0_SHRUB, B::TEX_L1_SHRUB, i));
+      }
+      add(std::make_unique<Shrub>(name("shrub-shrub", i), LVL(SHRUB, SHRUB, i)),
+          LVL(SHRUB, SHRUB, i));
+      merc("merc-shrub", i, LVL(MERC, SHRUB, i));
+      generic("gmerc-shrub", i, LVL(GMERC, SHRUB, i), kNormal);
+      generic("gmerc2-shrub", i, LVL(GMERC2, SHRUB, i), kPrim);
+      // alpha
+      if (vp == 0) {
+        tex("tex-alpha", lvl(B::TEX_L0_ALPHA, B::TEX_L1_ALPHA, i));
+      }
+      tfrag("tfrag-alpha", LVL(TFRAG, ALPHA, i), tfrag3::TFragmentTreeKind::TRANS);
+      tie_cat("tie-alpha", LVL(TIE, ALPHA, i), tfrag3::TieCategory::TRANS);
+      tie_cat("etie-alpha", LVL(ETIE, ALPHA, i), tfrag3::TieCategory::TRANS_ENVMAP);
+      merc("merc-alpha", i, LVL(MERC, ALPHA, i));
+      generic("gmerc-alpha", i, LVL(GMERC, ALPHA, i), kNormal);
+      generic("gmerc2-alpha", i, LVL(GMERC2, ALPHA, i), kPrim);
+      // pris2
+      if (vp == 0) {
+        tex("tex-pris2", lvl(B::TEX_L0_PRIS2, B::TEX_L1_PRIS2, i));
+      }
+      merc("merc-pris2", i, LVL(MERC, PRIS2, i));
+      generic("gmerc-pris2", i, LVL(GMERC, PRIS2, i), kNormal);
+      generic("gmerc2-pris2", i, LVL(GMERC2, PRIS2, i), kPrim);
+      // water
+      if (vp == 0) {
+        tex("tex-water", lvl(B::TEX_L0_WATER, B::TEX_L1_WATER, i));
+      }
+      merc("merc-water", i, LVL(MERC, WATER, i));
+      generic("gmerc-water", i, LVL(GMERC, WATER, i), kNormal);
+      generic("gmerc2-water", i, LVL(GMERC2, WATER, i), kPrim);
+      tfrag("tfrag-water", LVL(TFRAG, WATER, i), tfrag3::TFragmentTreeKind::WATER);
+      tie_cat("tie-water", LVL(TIE, WATER, i), tfrag3::TieCategory::WATER);
+      tie_cat("etie-water", LVL(ETIE, WATER, i), tfrag3::TieCategory::WATER_ENVMAP);
+      // pris
+      if (vp == 0) {
+        tex("tex-pris", lvl(B::TEX_L0_PRIS, B::TEX_L1_PRIS, i));
+      }
+      merc("merc-pris", i, LVL(MERC, PRIS, i));
+      generic("gmerc-pris", i, LVL(GMERC, PRIS, i), kNormal);
+      generic("gmerc2-pris", i, LVL(GMERC2, PRIS, i), kPrim);
+    }
+    for (int i = jakx::BACKGROUND_LEVEL_MAX; i < jakx::PRIS_LEVEL_MAX; i++) {
+      const int k = i - jakx::BACKGROUND_LEVEL_MAX;  // the car levels: own stride, painted cars
+      if (vp == 0) {
+        tex("tex-pris", lvl(B::TEX_L6_PRIS, B::TEX_L7_PRIS, k), false, true);
+      }
+      merc("merc-pris", i, lvl(VPB(MERC_L6_PRIS), VPB(MERC_L7_PRIS), k));
+      generic("gmerc-pris", i, lvl(VPB(GMERC_L6_PRIS), VPB(GMERC_L7_PRIS), k), kNormal);
+      generic("gmerc2-pris", i, lvl(VPB(GMERC2_L6_PRIS), VPB(GMERC2_L7_PRIS), k), kPrim);
+    }
+    // common level
+    merc("merc-lcom-tfrag", 0, (int)VPB(MERC_LCOM_TFRAG));
+    generic("gmerc-lcom-tfrag", 0, (int)VPB(GMERC_LCOM_TFRAG), kNormal);
+    generic("gmerc2-lcom-tfrag", 0, (int)VPB(GMERC2_LCOM_TFRAG), kPrim);
+    merc("merc-lcom-shrub", 0, (int)VPB(MERC_LCOM_SHRUB));
+    generic("gmerc-lcom-shrub", 0, (int)VPB(GMERC_LCOM_SHRUB), kNormal);
+    generic("gmerc2-lcom-shrub", 0, (int)VPB(GMERC2_LCOM_SHRUB), kPrim);
+    merc("merc-lcom-pris", 0, (int)VPB(MERC_LCOM_PRIS));
+    generic("gmerc-lcom-pris", 0, (int)VPB(GMERC_LCOM_PRIS), kNormal);
+    generic("gmerc2-lcom-pris", 0, (int)VPB(GMERC2_LCOM_PRIS), kPrim);
+    merc("merc-lcom-water", 0, (int)VPB(MERC_LCOM_WATER));
+    generic("gmerc-lcom-water", 0, (int)VPB(GMERC_LCOM_WATER), kNormal);
+    generic("gmerc2-lcom-water", 0, (int)VPB(GMERC2_LCOM_WATER), kPrim);
+    for (B b : {VPB(SHADOW), VPB(SHADOW2), VPB(SHADOW3)}) {
+      add(std::make_unique<Shadow2>(fmt::format("shadow-{}", (int)b), (int)b), (int)b);
+    }
+    generic("generic-sprite-1", 0, (int)VPB(GENERIC_SPRITE_1), kPrim);
+    add(std::make_unique<Sprite3>(fmt::format("particles-vp{}", vp), (int)VPB(PARTICLES)),
+        (int)VPB(PARTICLES));
+    generic("generic-sprite-2", 0, (int)VPB(GENERIC_SPRITE_2), kPrim);
+    generic("generic-sprite-3", 0, (int)VPB(GENERIC_SPRITE_3), kPrim);
+    add(std::make_unique<Warp>(fmt::format("generic-warp-vp{}", vp), (int)VPB(GENERIC_WARP),
+                               s_generic2),
+        (int)VPB(GENERIC_WARP));
+  }
+#undef LVL
+#undef VPB
+  vp = -1;
+  tex("tex-lcom-tfrag", (int)B::TEX_LCOM_TFRAG);
+  tex("tex-lcom-shrub", (int)B::TEX_LCOM_SHRUB);
+  tex("tex-lcom-pris", (int)B::TEX_LCOM_PRIS);
+  tex("tex-lcom-sky-post", (int)B::TEX_LCOM_SKY_POST);
+  tex("tex-lcom-water", (int)B::TEX_LCOM_WATER);
+  tex("tex-sprite", (int)B::TEX_SPRITE);
+  tex("tex-warp", (int)B::TEX_WARP);
+  // apply_motion_blur runs after this empty bucket
+  add(std::make_unique<SkipRenderer>("bucket-784", (int)B::BUCKET784), (int)B::BUCKET784);
+  tex("debug-no-zbuf1", (int)B::DEBUG_NO_ZBUF1, true);
+  tex("tex-hud-hud-alpha", (int)B::TEX_HUD_HUD_ALPHA, true);
+  direct("hud-draw-hud-alpha", B::HUD_DRAW_HUD_ALPHA);
+  generic("bucket788", 0, (int)B::BUCKET788, kPrim);
+  tex("tex-hud-pris2", (int)B::TEX_HUD_PRIS2, true);
+  direct("hud-draw-pris2", B::HUD_DRAW_PRIS2);
+  direct("bucket791", B::BUCKET791);
+  direct("bucket792", B::BUCKET792);
+  direct("debug", B::DEBUG);
+  direct("debug-no-zbuf2", B::DEBUG_NO_ZBUF2);
+  direct("debug-menu", B::DEBUG_MENU);
+
+  s_eyes->init_shaders(s_srs->shaders);
+  s_eyes->init_textures(*pool, g_game_version);
+  for (auto& r : s_jakx_renderers) {
+    r->init_shaders(s_srs->shaders);
+    r->init_textures(*pool, g_game_version);
+  }
+  s_blackout = std::make_unique<FullScreenDraw>();
+  s_movie = std::make_unique<MovieRenderer>();
+  s_movie_captions = std::make_unique<DirectRenderer>("movie-caption", 0, 0x4000);
+  s_movie_captions->init_shaders(s_srs->shaders);
+  switch_run_logf("[dkgl] jakx init ok: programs=%d renderers=%d mem=%u KB persistent used=%u B",
+                  loaded, (int)s_jakx_renderers.size(), mem_bytes() / 1024, s_persist.used);
+  return true;
+}
+
 namespace {
 // FIX 124 (AI-assisted): dkgl bind seam -> TexturePool draw stamp (see
 // dkgl_state.h). dk_renderer owns the pool and it outlives dkgl.
@@ -2818,8 +3351,15 @@ bool init(TexturePool* pool, Loader* loader) {
     return true;
   }
   if (g_game_version != GameVersion::Jak1 && g_game_version != GameVersion::Jak2 &&
-      g_game_version != GameVersion::Jak3) {
+      g_game_version != GameVersion::Jak3 && g_game_version != GameVersion::JakX) {
     return false;
+  }
+  if (g_game_version == GameVersion::JakX) {
+    s_cmd_bytes = 6 * 1024 * 1024;
+    s_cmd_spare_bytes = 2 * 1024 * 1024;
+    s_data_bytes = 40 * 1024 * 1024;  // every visible index list, per viewport
+    s_ubo_bytes = 8 * 1024 * 1024;
+    s_persist_bytes = 8 * 1024 * 1024;
   }
   if (flag("gk_dkocean_native.txt")) {
     switch_run_logf("[dkgl] gk_dkocean_native.txt: native dk ocean kept");
@@ -2838,7 +3378,7 @@ bool init(TexturePool* pool, Loader* loader) {
 
   DkDevice dev = dkdev::device_handle();
   DkMemBlockMaker mm;
-  dkMemBlockMakerDefaults(&mm, dev, (kMemBytes + DK_MEMBLOCK_ALIGNMENT - 1) &
+  dkMemBlockMakerDefaults(&mm, dev, (mem_bytes() + DK_MEMBLOCK_ALIGNMENT - 1) &
                                         ~(DK_MEMBLOCK_ALIGNMENT - 1));
   mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
   s_mem = dkMemBlockCreate(&mm);
@@ -2846,18 +3386,18 @@ bool init(TexturePool* pool, Loader* loader) {
   mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
   s_code = dkMemBlockCreate(&mm);
   if (!s_mem || !s_code) {
-    switch_run_logf("[dkgl] init failed: memblocks (%u KB + %u KB)", kMemBytes / 1024,
+    switch_run_logf("[dkgl] init failed: memblocks (%u KB + %u KB)", mem_bytes() / 1024,
                     kCodeBytes / 1024);
     return false;
   }
   s_cpu = (u8*)dkMemBlockGetCpuAddr(s_mem);
   s_gpu = dkMemBlockGetGpuAddr(s_mem);
   for (u32 i = 0; i < kSlots; ++i) {
-    const u32 base = i * kSlotBytes;
-    s_data[i] = Ring{base + kCmdBytes + kCmdSpareBytes, kDataBytes, 0, 0, 0};
-    s_ubo[i] = Ring{base + kCmdBytes + kCmdSpareBytes + kDataBytes, kUboBytes, 0, 0, 0};
+    const u32 base = i * slot_bytes();
+    s_data[i] = Ring{base + s_cmd_bytes + s_cmd_spare_bytes, s_data_bytes, 0, 0, 0};
+    s_ubo[i] = Ring{base + s_cmd_bytes + s_cmd_spare_bytes + s_data_bytes, s_ubo_bytes, 0, 0, 0};
   }
-  s_persist = Ring{kSlots * kSlotBytes, kPersistBytes, 0, 0, 0};
+  s_persist = Ring{kSlots * slot_bytes(), s_persist_bytes, 0, 0, 0};
   DkCmdBufMaker cm;
   dkCmdBufMakerDefaults(&cm, dev);
   cm.cbAddMem = cmd_add_mem;
@@ -2887,9 +3427,26 @@ bool init(TexturePool* pool, Loader* loader) {
   install_glad();
   // #19: decide before ShaderLibrary links the programs (SharedRenderState below)
   s_merc_native = flag("gk_dkgl_nativemerc.txt") || flag("gk_dkgl_noemerc.txt");
-  dktexgpu::set_desc_invalidate(!flag("gk_dk_nodescinval.txt"));  // FIX 159 A/B
+  bool desc_inval = !flag("gk_dk_nodescinval.txt");  // FIX 159 A/B
+#if !defined(__SWITCH2__)
+  // Jak X (AI-assisted): present_frame() already does this once per frame; emptying the L2 cache
+  // again for each of the ~100 recorded parts cost ~0.3 ms per race frame on the NX1.
+  desc_inval = desc_inval && g_game_version != GameVersion::JakX;
+#endif
+  dktexgpu::set_desc_invalidate(desc_inval);
+#if !defined(__SWITCH2__)
+  if (g_game_version == GameVersion::JakX &&
+      access("sdmc:/switch/jakx/gk_nogpuprof.txt", F_OK) != 0) {
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, dkdev::device_handle(), 0x2000);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    s_probe.mem = dkMemBlockCreate(&mm);
+    s_probe.on = s_probe.mem != nullptr;
+    switch_run_logf("[dk] draw probe %s", s_probe.on ? "ON" : "FAILED");
+  }
+#endif
   switch_run_logf("[dk] FIX 159 descriptor-cache invalidate %s",
-                  dktexgpu::desc_invalidate_flags() ? "ON" : "OFF (gk_dk_nodescinval.txt)");
+                  dktexgpu::desc_invalidate_flags() ? "ON" : "OFF (once per frame only)");
   force_program_inert(s_merc_native ? "merc2" : nullptr);
   set_emitter(&s_emitter);
   set_external_buffer_lookup(loader_buffer);
@@ -2916,6 +3473,13 @@ bool init(TexturePool* pool, Loader* loader) {
     // branches today, so this is unreachable until J4 adds the Jak3 dispatch +
     // record path; landing it early keeps the bucket table testable on PC builds.
     if (!init_jak3(pool, loader, loaded)) {
+      return false;
+    }
+    s_active = true;
+    return true;
+  }
+  if (g_game_version == GameVersion::JakX) {
+    if (!init_jakx(pool, loader, loaded)) {
       return false;
     }
     s_active = true;
@@ -3012,7 +3576,7 @@ bool init(TexturePool* pool, Loader* loader) {
       s_depth_cue ? " + depth-cue 64" : "",
       !s_merc2 ? "" : (s_merc_native ? " + emerc x8 (native merc)" : " + merc2+emerc x8"),
       s_eyes ? " + eyes 54" : "",
-      kMemBytes / 1024,
+      mem_bytes() / 1024,
       s_persist.used);
   return true;
 }
@@ -3021,6 +3585,38 @@ void capture_frame(const void* chain_data, u32 chain_offset) {
   if (capture_begin(chain_data, chain_offset)) {
     capture_end();
   }
+}
+
+// The frame depth image as a sampleable texture (glow probes). False = no alias.
+bool ensure_frame_depth_alias() {
+  // the probe samples the frame depth: alias it, and alias it AGAIN after a swapchain resize
+  // (Switch 2 dock/undock re-creates the depth image -- run 12: the stale alias pointed at the
+  // freed one and Jak 2 faulted the GPU, DkResult_Fail 0x367, right after every resize).
+  // dkdev::resize() idles the GPU first, so rewriting the descriptor here is safe.
+  static int s_alias_w = 0, s_alias_h = 0;
+  if (s_frame_depth_alias != 0 && (s_alias_w != s_fb_w || s_alias_h != s_fb_h)) {
+    if (dktexgpu::alias_external_image(s_frame_depth_alias, dkdev::frame_depth_image(), s_fb_w,
+                                       s_fb_h) == 0) {
+      switch_run_logf("[dkgl] glow: frame depth re-alias FAILED, glow disabled");
+      return false;
+    }
+    switch_run_logf("[dkgl] glow: frame depth re-aliased %dx%d -> %dx%d", s_alias_w, s_alias_h,
+                    s_fb_w, s_fb_h);
+    s_alias_w = s_fb_w;
+    s_alias_h = s_fb_h;
+  }
+  if (s_frame_depth_alias == 0) {
+    s_alias_w = s_fb_w;
+    s_alias_h = s_fb_h;
+    s_frame_depth_alias =
+        dktexgpu::alias_external_image(0, dkdev::frame_depth_image(), s_fb_w, s_fb_h);
+    if (s_frame_depth_alias == 0) {
+      switch_run_logf("[dkgl] glow: no frame depth alias, glow disabled");
+      return false;
+    }
+    set_frame_depth_tex(s_frame_depth_alias);
+  }
+  return true;
 }
 
 bool capture_begin(const void* chain_data, u32 chain_offset) {
@@ -3036,7 +3632,7 @@ bool capture_begin(const void* chain_data, u32 chain_offset) {
   static bool s_copyback_checked = false;
   if (!s_copyback_checked) {
     s_copyback_checked = true;
-    s_copyback_on = flag("gk_dkgl_copyback.txt");
+    s_copyback_on = flag("gk_dkgl_copyback.txt") || g_game_version == GameVersion::JakX;
     g_dkgl_copyprobe = true;
     switch_run_logf("[dkgl] copyback %s (gk_dkgl_copyback.txt)",
                     s_copyback_on ? "ON" : "off");
@@ -3066,13 +3662,14 @@ bool capture_begin(const void* chain_data, u32 chain_offset) {
     }
     s_fence_armed[s_slot] = false;
   }
+  probe_frame();
   s_data[s_slot].used = 0;
   s_ubo[s_slot].used = 0;
   ++s_ubo_gen;
   s_spare_used = false;
   s_cap_overflows_before = s_cmd_overflows;
   dkCmdBufClear(s_cb);
-  dkCmdBufAddMemory(s_cb, s_mem, s_slot * kSlotBytes, kCmdBytes);
+  dkCmdBufAddMemory(s_cb, s_mem, s_slot * slot_bytes(), s_cmd_bytes);
 
   // OpenGLRenderer::dispatch_buckets_jak1: CALL to the default-regs chain, then the buckets.
   // jak2 (§7.2 HW debug 2026-11-01): dispatch_buckets_jak2 reads "buckets_base =
@@ -3100,6 +3697,16 @@ bool capture_begin(const void* chain_data, u32 chain_offset) {
     }
   } else {
     s_srs->default_regs_buffer = 0;  // GL jak2 never sets one
+  }
+  if (g_game_version == GameVersion::JakX) {
+    // the real VisDataHandler runs in bucket 2 (fog, vis, cameras, viewport rects)
+    s_jakx_native_frame = false;
+    s_srs->reset();
+    s_srs->offset_of_s7 = offset_of_s7();
+    s_srs->bucket_for_vis_copy = (int)jakx::BucketId::BUCKET2;
+    s_srs->num_vis_to_copy = jakx::PRIS_LEVEL_MAX;
+    ensure_frame_depth_alias();
+  } else if (!head_call) {
     // FIX 156 (AI-assisted, jak3 HW 2026-11-23: distant wasteland cars/grass solid black):
     // gen-2 fog colour comes from GL VisDataHandler (bucket 2, vif0 of each vis packet, last
     // wins). That bucket is native-only (census §2), so dkgl Merc2/Generic2 kept the
@@ -3178,6 +3785,17 @@ void capture_until(int bucket) {
   // upload replay, so each GL renderer looks textures up in VRAM as GL would see it there.
   while (s_cap_next < s_bucket_count && s_bucket_ids[s_cap_next] < bucket) {
     const int i = s_cap_next++;
+    if (s_jakx_native_world && s_bucket_ids == s_jakx_ids) {
+      if (i == (int)jakx::BucketId::BUCKET2 + 1) {
+        s_jakx_native_frame = s_srs->num_viewports < 2;  // bucket 2 just counted the views
+      }
+      if (s_jakx_native_frame && i < kJakXBuckets && s_jakx_world_bucket[i]) {
+        s_lists[i].segs.clear();
+        s_lists[i].valid = false;
+        s_lists[i].draws = 0;
+        continue;
+      }
+    }
     if (s_renderers[i]) {
       const auto t0 = std::chrono::steady_clock::now();
       run_bucket(s_renderers[i], s_cap_chain, s_cap_base, s_bucket_ids[i], i);
@@ -3259,34 +3877,9 @@ bool glow_begin() {
   if (idx < 0) {
     return false;
   }
-  // the probe samples the frame depth: alias it, and alias it AGAIN after a swapchain resize
-  // (Switch 2 dock/undock re-creates the depth image -- run 12: the stale alias pointed at the
-  // freed one and Jak 2 faulted the GPU, DkResult_Fail 0x367, right after every resize).
-  // dkdev::resize() idles the GPU first, so rewriting the descriptor here is safe.
-  static int s_alias_w = 0, s_alias_h = 0;
-  if (s_frame_depth_alias != 0 && (s_alias_w != s_fb_w || s_alias_h != s_fb_h)) {
-    if (dktexgpu::alias_external_image(s_frame_depth_alias, dkdev::frame_depth_image(), s_fb_w,
-                                       s_fb_h) == 0) {
-      switch_run_logf("[dkgl] glow: frame depth re-alias FAILED, glow disabled");
-      s_glow.reset();
-      return false;
-    }
-    switch_run_logf("[dkgl] glow: frame depth re-aliased %dx%d -> %dx%d", s_alias_w, s_alias_h,
-                    s_fb_w, s_fb_h);
-    s_alias_w = s_fb_w;
-    s_alias_h = s_fb_h;
-  }
-  if (s_frame_depth_alias == 0) {
-    s_alias_w = s_fb_w;
-    s_alias_h = s_fb_h;
-    s_frame_depth_alias =
-        dktexgpu::alias_external_image(0, dkdev::frame_depth_image(), s_fb_w, s_fb_h);
-    if (s_frame_depth_alias == 0) {
-      switch_run_logf("[dkgl] glow: no frame depth alias, glow disabled");
-      s_glow.reset();
-      return false;
-    }
-    set_frame_depth_tex(s_frame_depth_alias);
+  if (!ensure_frame_depth_alias()) {
+    s_glow.reset();
+    return false;
   }
   s_lists[idx].segs.clear();
   s_lists[idx].valid = false;
@@ -3584,7 +4177,7 @@ void distort_dma(DmaFollower& dma) {
   // FIX 142 (AI-assisted): DYNAMIC_DRAW, not STATIC_DRAW. buffer_data() pins every
   // STATIC_DRAW+data spec into the 2 MB persistent ring; the distort verts/indices are
   // REBUILT EVERY FRAME (distort_build_vertices clears both), so a few distort frames
-  // exhausted kPersistBytes and from then on the ring_alloc failed -> BufferObj stayed
+  // exhausted s_persist_bytes and from then on the ring_alloc failed -> BufferObj stayed
   // dead/empty -> the draw was skipped every active frame with exactly
   //   "draw skipped: attrib 0 buffer ... dead/empty (program sprite_distort, ...)"
   // (2026-11-20 HW run: skip attrib 567, no distort pass ever visible -- the PeaceMaker/Vulcan
@@ -3617,6 +4210,15 @@ void distort_end() {
 }
 bool record_distort() {
   return record_side_list(kDistortList);
+}
+
+void set_jakx_native_world(bool on) {
+  mark_jakx_world_buckets();
+  s_jakx_native_world = on;
+}
+
+bool jakx_native_frame() {
+  return s_jakx_native_frame;
 }
 
 int capture_cpu_top(int* bucket, double* ms, int max) {
@@ -3721,14 +4323,91 @@ void run_copy_back() {
   s_cur_bucket = -1;
 }
 
+// OpenGLRenderer::draw_movie_captions
+static void run_movie_captions(const void* ee_mem, u32 chain, ScopedProfilerNode& prof) {
+  constexpr int kMaxTransfers = 4096;
+  s_movie_captions->reset_state();
+  DmaFollower dma(ee_mem, chain);
+  for (int i = 0; i < kMaxTransfers; i++) {
+    const auto kind = dma.current_tag().kind;
+    if (kind != DmaTag::Kind::CNT && kind != DmaTag::Kind::REF && kind != DmaTag::Kind::NEXT) {
+      break;
+    }
+    auto data = dma.read_and_advance();
+    const auto vif1 = data.vifcode1().kind;
+    if (data.size_bytes && (vif1 == VifCode::Kind::DIRECT || vif1 == VifCode::Kind::DIRECTHL)) {
+      s_movie_captions->render_gif(data.data, data.size_bytes, s_srs.get(), prof);
+    }
+  }
+  s_movie_captions->flush_pending(s_srs.get(), prof);
+}
+
+bool capture_movie(const std::shared_ptr<const MovieVideoFrame>& frame,
+                   const void* ee_mem,
+                   u32 caption_chain) {
+  if (!s_movie || !frame || !capture_begin(ee_mem, caption_chain)) {
+    return false;
+  }
+  for (auto& l : s_lists) {
+    l.segs.clear();
+    l.valid = false;
+    l.draws = 0;
+  }
+  s_cap_next = s_bucket_count;  // no game buckets in this frame
+  constexpr int kList = (int)jakx::BucketId::BLIT;  // any plain bucket list will do
+  s_cur_bucket = kList;
+  begin_bucket();
+  s_emitter.bucket_start();
+  if (bound_framebuffer() != 0) {
+    bind_framebuffer(0);
+  }
+  pending_target_consumed();
+  // letterbox to 16:9, as OpenGLRenderer::render
+  int w = s_fb_w, h = s_fb_h;
+  if (w * 9 > h * 16) {
+    w = h * 16 / 9;
+  } else {
+    h = w * 9 / 16;
+  }
+  viewport((s_fb_w - w) / 2, (s_fb_h - h) / 2, w, h);
+  s_color_mask = DkColorMask_RGBA;
+  set_int_attrib_draws(true);
+  open_segment(true);
+  {
+    ProfilerNode node("movie");
+    ScopedProfilerNode prof(&node);
+    s_movie->draw(frame, false, false, 1.f, s_srs.get(), prof);
+    viewport(0, 0, s_fb_w, s_fb_h);
+    if (caption_chain) {
+      run_movie_captions(ee_mem, caption_chain, prof);
+    }
+  }
+  restore_bucket_end_state();
+  close_segment();
+  s_lists[kList].valid = true;
+  s_cur_bucket = -1;
+  s_movie_frame = true;
+  capture_end();
+  s_movie_frame = false;
+  static bool s_logged = false;
+  if (!s_logged) {
+    s_logged = true;
+    switch_run_logf("[dkgl] first movie frame %dx%d", frame->width, frame->height);
+  }
+  return true;
+}
+
 void capture_end() {
   if (!s_cap_open) {
     return;
   }
   capture_until(kBlackoutList);  // whatever the replay did not reach
   s_cap_open = false;
-  run_copy_back();  // FIX 138: GL blit_display/do_copy_back order -- before the fade
-  run_blackout(s_pmode_alp.load(std::memory_order_relaxed));
+  if (!s_movie_frame) {
+    run_copy_back();  // FIX 138: GL blit_display/do_copy_back order -- before the fade
+  }
+  // GL draws a movie frame with pmode_alp 1: never faded
+  run_blackout(s_movie_frame ? 1.f : s_pmode_alp.load(std::memory_order_relaxed));
   frame_end();
   s_recording = false;
   if (s_cmd_overflows != s_cap_overflows_before) {
@@ -3754,8 +4433,8 @@ void capture_end() {
                             : g_game_version == GameVersion::Jak2
                                   ? (int)jak2::BucketId::OCEAN_NEAR
                                   : (int)jak3::BucketId::OCEAN_NEAR))]
-            .segs.size(), s_data[s_slot].high / 1024, kDataBytes / 1024,
-        s_ubo[s_slot].high / 1024, kUboBytes / 1024, s_data[s_slot].fails, s_ubo[s_slot].fails,
+            .segs.size(), s_data[s_slot].high / 1024, s_data_bytes / 1024,
+        s_ubo[s_slot].high / 1024, s_ubo_bytes / 1024, s_data[s_slot].fails, s_ubo[s_slot].fails,
         (unsigned long long)draw_count(), (unsigned long long)skipped_draw_count(),
         (unsigned long long)inert_draw_count(), (unsigned long long)no_texture_draw_count(),
         (unsigned long long)bad_attrib_draw_count(),
@@ -4000,6 +4679,14 @@ bool record_bucket(int bucket) {
   }
   DkCmdBuf cb = dkdev::cmd_handle();
   for (const Segment& seg : s_lists[idx].segs) {
+    if (seg.particle_layer != 0) {
+      if (seg.particle_layer == 1) {
+        dksprite::layer_begin();
+      } else {
+        dksprite::layer_end(s_fb_w, s_fb_h);
+      }
+      continue;
+    }
     if (seg.blit) {
       const DkImage* img = (const DkImage*)dktexgpu::image_of(seg.blit_dst_tex);
       if (img) {
@@ -4238,10 +4925,17 @@ bool eyes_active() {
 }
 void note_interleaved_frame() {}
 void capture_frame(const void*, u32) {}
+bool capture_movie(const std::shared_ptr<const MovieVideoFrame>&, const void*, u32) {
+  return false;
+}
 bool capture_begin(const void*, u32) {
   return false;
 }
 void capture_until(int) {}
+void set_jakx_native_world(bool) {}
+bool jakx_native_frame() {
+  return false;
+}
 int capture_cpu_top(int*, double*, int) {
   return 0;
 }

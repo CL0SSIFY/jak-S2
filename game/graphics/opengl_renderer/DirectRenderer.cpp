@@ -1,5 +1,6 @@
 #include "DirectRenderer.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "game/graphics/opengl_renderer/background/background_common.h"
@@ -21,6 +22,7 @@
 DirectRenderer::ScissorState DirectRenderer::m_scissor;
 
 constexpr PerGameVersion<int> game_height(448, 416, 416, 416);
+constexpr float SCREEN_TOP = (float)0x7300 / 0x10000;
 
 #if defined(__SWITCH__)
 #include <cstring>
@@ -31,6 +33,7 @@ constexpr PerGameVersion<int> game_height(448, 416, 416, 416);
 
 namespace dkgl {
 void note_sky_fold_draw();  // dkgl_frame.cpp, FIX 149: half-res sky menu detector
+void set_direct_simple(bool on);  // dkgl_draw.cpp
 }
 
 static void boot_log_dr(const char* msg) {
@@ -162,6 +165,37 @@ void DirectRenderer::render(DmaFollower& dma,
   pre_render();
   // if we're rendering from a bucket, we should start off we a totally reset state:
   reset_state();
+
+#if defined(__SWITCH__)
+  m_fold_next = -1;
+  static const bool s_fold_off = access("sdmc:/switch/jakx/gk_dk_hudtwice.txt", F_OK) == 0;
+  if (m_enabled && !s_fold_off && render_state->version == GameVersion::JakX &&
+      m_name == "hud-draw-hud-alpha") {
+    m_fold_batches.clear();
+    m_fold_scan = true;
+    const auto scissor_before = m_scissor;  // the first look must not change what the real pass sees
+    const bool scissor_enable_before = m_scissor_enable;
+    DmaFollower scan = dma;
+    while (scan.current_tag_offset() != render_state->next_bucket) {
+      auto data = scan.read_and_advance();
+      if (data.size_bytes) {
+        render_vif(data.vif0(), data.vif1(), data.data, data.size_bytes, render_state, prof);
+      }
+      if (scan.current_tag_offset() == render_state->default_regs_buffer) {
+        scan.read_and_advance();  // cnt
+        ASSERT(scan.current_tag().kind == DmaTag::Kind::RET);
+        scan.read_and_advance();  // ret
+      }
+    }
+    flush_pending(render_state, prof);
+    m_fold_scan = false;
+    hud_fold::decide(m_fold_batches, &m_fold);
+    m_fold_next = 0;
+    m_scissor = scissor_before;
+    m_scissor_enable = scissor_enable_before;
+    reset_state();
+  }
+#endif
 
   // just dump the DMA data into the other the render function
   while (dma.current_tag_offset() != render_state->next_bucket) {
@@ -341,6 +375,21 @@ u32 DirectRenderer::ring_reserve(u32 bytes) {
 #endif
 
 void DirectRenderer::flush_pending(SharedRenderState* render_state, ScopedProfilerNode& prof) {
+#if defined(__SWITCH__)
+  if (m_fold_scan) {  // Jak X HUD: only look, same bookkeeping as a real flush
+    if (m_prim_buffer.vert_count > 0) {
+      m_fold_batches.push_back(
+          hud_fold::make_batch(m_prim_buffer.vertices.data(), m_prim_buffer.vert_count));
+    }
+    for (auto& tex_state : m_buffered_tex_state) {
+      tex_state.used = false;
+    }
+    m_next_free_tex_state = 0;
+    m_current_tex_state_idx = -1;
+    m_prim_buffer.vert_count = 0;
+    return;
+  }
+#endif
   // update opengl state
   if (m_blend_state_needs_gl_update) {
     update_gl_blend();
@@ -353,7 +402,7 @@ void DirectRenderer::flush_pending(SharedRenderState* render_state, ScopedProfil
   }
 
   if (m_test_state_needs_gl_update) {
-    update_gl_test();
+    update_gl_test(render_state->version);
     m_test_state_needs_gl_update = false;
   }
 
@@ -374,6 +423,22 @@ void DirectRenderer::flush_pending(SharedRenderState* render_state, ScopedProfil
   // textures, so we only return after we've updated the full state
   if (m_prim_buffer.vert_count == 0) {
     return;
+  }
+
+  // Jak X (AI-assisted): the game fades the screen with a full-screen rectangle here and keeps
+  // drawing it with alpha 0 when there is no fade: 0.9 GPU ms on the Switch 1 for no visible change.
+  if (render_state->version == GameVersion::JakX && m_name == "debug-no-zbuf2" &&
+      !m_prim_gl_state.texture_enable && m_blend_state.alpha_blend_enable &&
+      m_blend_state.a == GsAlpha::BlendMode::SOURCE && m_blend_state.b == GsAlpha::BlendMode::DEST &&
+      m_blend_state.c == GsAlpha::BlendMode::SOURCE && m_blend_state.d == GsAlpha::BlendMode::DEST) {
+    bool invisible = true;
+    for (u32 i = 0; i < (u32)m_prim_buffer.vert_count && invisible; i++) {
+      invisible = m_prim_buffer.vertices[i].rgba[3] == 0;
+    }
+    if (invisible) {
+      m_prim_buffer.vert_count = 0;
+      return;
+    }
   }
 
   if (m_debug_state.disable_texture) {
@@ -465,6 +530,21 @@ void DirectRenderer::flush_pending(SharedRenderState* render_state, ScopedProfil
   int draw_count = 0;
   int num_tris = 0;
 
+#if defined(__SWITCH__)
+  // Jak X (AI-assisted): short fragment shader when no vertex needs the special cases.
+  bool simple = render_state->version == GameVersion::JakX;
+  for (u32 i = 0; i < (u32)m_prim_buffer.vert_count && simple; i++) {
+    const Vertex& v = m_prim_buffer.vertices[i];
+    simple = v.tcc && !v.decal && !v.fog_enable && !v.use_uv;
+  }
+  dkgl::set_direct_simple(simple);
+  bool hud_once = false;
+  if (m_fold_next >= 0) {
+    hud_once = m_fold_next < (int)m_fold.size() && m_fold[m_fold_next];
+    m_fold_next++;
+  }
+#endif
+
   if (m_test_state_needs_double_draw && current_shader == m_uniforms.normal_shader_id) {
     // this batch thing is a hack to make the sky in jak 2 draw correctly.
     // This is the usual atest with FB_ONLY issue.
@@ -495,14 +575,19 @@ void DirectRenderer::flush_pending(SharedRenderState* render_state, ScopedProfil
     // GEQUAL; sun/moon: aref 0x70 afail RGB_ONLY) and it draws first after BLIT_START
     // onto the cleared depth, so the argument above holds unchanged. Its menu backdrop
     // (blit-menu-mode, atest ALWAYS) never double-draws and is untouched.
-    if (m_name == "sky-draw" || m_name == "sky") {
+    if (hud_once) {
+      n_batch = m_prim_buffer.vert_count;
+    }
+    if (hud_once || m_name == "sky-draw" || m_name == "sky") {
       while (offset < m_prim_buffer.vert_count) {
         glDepthMask(GL_TRUE);
         glUniform1f(m_uniforms.alpha_min, -10);
         glUniform1f(m_uniforms.alpha_max, 10);
         gfx::count_draw(n_batch);
         glDrawArrays(GL_TRIANGLES, first_vert + offset, n_batch);
-        dkgl::note_sky_fold_draw();
+        if (!hud_once) {
+          dkgl::note_sky_fold_draw();
+        }
         offset += n_batch;
         draw_count++;
         num_tris += n_batch / 3;
@@ -553,6 +638,10 @@ void DirectRenderer::flush_pending(SharedRenderState* render_state, ScopedProfil
     num_tris += m_prim_buffer.vert_count / 3;
     draw_count++;
   }
+
+#if defined(__SWITCH__)
+  dkgl::set_direct_simple(false);
+#endif
 
   if (m_debug_state.wireframe) {
     render_state->shaders[ShaderId::DEBUG_RED].activate();
@@ -814,7 +903,7 @@ void DirectRenderer::update_gl_blend() {
   }
 }
 
-void DirectRenderer::update_gl_test() {
+void DirectRenderer::update_gl_test(GameVersion version) {
   const auto& state = m_test_state;
 
   if (state.zte) {
@@ -848,8 +937,17 @@ void DirectRenderer::update_gl_test() {
                                 m_test_state.alpha_test == GsTest::AlphaTest::NEVER &&
                                 m_test_state.afail == GsTest::AlphaFail::FB_ONLY;
 
-  if (m_test_state.afail == GsTest::AlphaFail::FB_ONLY ||
-      m_test_state.afail == GsTest::AlphaFail::RGB_ONLY) {
+  bool jakx_rgb_only_trick = version == GameVersion::JakX && m_test_state.alpha_test_enable &&
+                             m_test_state.alpha_test == GsTest::AlphaTest::NEVER &&
+                             m_test_state.afail == GsTest::AlphaFail::RGB_ONLY;
+  alpha_trick_to_disable = alpha_trick_to_disable || jakx_rgb_only_trick;
+
+  bool jakx_no_alpha_test = version == GameVersion::JakX && !m_test_state.alpha_test_enable;
+
+  if (jakx_rgb_only_trick || jakx_no_alpha_test) {
+    m_test_state_needs_double_draw = false;
+  } else if (m_test_state.afail == GsTest::AlphaFail::FB_ONLY ||
+             m_test_state.afail == GsTest::AlphaFail::RGB_ONLY) {
     m_test_state_needs_double_draw = true;
   } else {
     m_test_state_needs_double_draw = false;
@@ -1028,6 +1126,12 @@ void DirectRenderer::render_gif(const u8* data,
               break;
             case GifTag::RegisterDescriptor::XYZF2:
               handle_xyzf2(register_data, render_state, prof);
+              break;
+            case GifTag::RegisterDescriptor::ST:
+              handle_st(register_data);
+              break;
+            case GifTag::RegisterDescriptor::XYZ2:
+              handle_xyz2(register_data, render_state, prof);
               break;
             default:
               ASSERT_MSG(false, fmt::format("Register {} is not supported in reglist mode yet\n",
@@ -1351,12 +1455,16 @@ void DirectRenderer::handle_xyz2_packed(const u8* data,
   u64 upper;
   memcpy(&upper, data + 8, 8);
   u32 z = upper;
+  if (render_state->version == GameVersion::JakX) {
+    z = std::min<u32>(z, 0xffffff);
+  }
 
   bool adc = upper & (1ull << 47);
   handle_xyzf2_common(x << 16, y << 16, z, 0, render_state, prof, !adc);
 }
 
 PerGameVersion<u32> normal_zbp = {448, 304, 304, 304};
+constexpr u32 JAKX_VIEWPORT_ZBP[] = {302, 306, 350};
 void DirectRenderer::handle_zbuf1(u64 val,
                                   SharedRenderState* render_state,
                                   ScopedProfilerNode& prof) {
@@ -1364,7 +1472,12 @@ void DirectRenderer::handle_zbuf1(u64 val,
   // way - 24-bit, at offset 448.
   GsZbuf x(val);
   ASSERT(x.psm() == TextureFormat::PSMZ24);
-  ASSERT(x.zbp() == normal_zbp[render_state->version]);
+  if (render_state->version == GameVersion::JakX) {
+    ASSERT(std::find(std::begin(JAKX_VIEWPORT_ZBP), std::end(JAKX_VIEWPORT_ZBP), x.zbp()) !=
+           std::end(JAKX_VIEWPORT_ZBP));
+  } else {
+    ASSERT(x.zbp() == normal_zbp[render_state->version]);
+  }
 
   bool write = !x.zmsk();
   //  ASSERT(write);
@@ -1478,8 +1591,18 @@ void DirectRenderer::handle_prim(u64 val,
 }
 
 void DirectRenderer::handle_rgbaq(u64 val) {
-  ASSERT((val >> 32) == 0);  // q = 0
   memcpy(m_prim_building.rgba_reg.data(), &val, 4);
+  u32 q = val >> 32;
+  if (q != 0) {
+    memcpy(&m_prim_building.Q, &q, 4);
+  }
+}
+
+void DirectRenderer::handle_st(u64 val) {
+  u32 s = val;
+  u32 t = val >> 32;
+  memcpy(&m_prim_building.st_reg.x(), &s, 4);
+  memcpy(&m_prim_building.st_reg.y(), &t, 4);
 }
 
 int DirectRenderer::get_texture_unit_for_current_reg(SharedRenderState* render_state,
@@ -1527,8 +1650,16 @@ void DirectRenderer::handle_xyzf2_common(u32 x,
   bool fge = m_prim_gl_state.fogging_enable;
   bool use_uv = m_prim_gl_state.use_uv;
 
-  math::Vector<float, 4> scissor(m_scissor.scax0, m_scissor.scax1, m_scissor.scay0,
-                                 m_scissor.scay1);
+  // screen height in jak x swaps to 384 for horizontal splitscreen, stretch it to the full
+  // height when drawing to the whole screen
+  float y_scale = 1.f;
+  if (render_state->version == GameVersion::JakX && render_state->current_viewport < 0 &&
+      render_state->game_screen_height > 0) {
+    y_scale = (float)game_height[render_state->version] / render_state->game_screen_height;
+  }
+  m_prim_buffer.y_scale = y_scale;
+  math::Vector<float, 4> scissor(m_scissor.scax0, m_scissor.scax1, m_scissor.scay0 * y_scale,
+                                 m_scissor.scay1 * y_scale);
 
   switch (m_prim_building.kind) {
     case GsPrim::Kind::SPRITE: {
@@ -1719,6 +1850,19 @@ void DirectRenderer::handle_xyzf2(u64 val,
   handle_xyzf2_common(x << 16, y << 16, z, f, render_state, prof, true);
 }
 
+void DirectRenderer::handle_xyz2(u64 val,
+                                 SharedRenderState* render_state,
+                                 ScopedProfilerNode& prof) {
+  u32 x = val & 0xffff;
+  u32 y = (val >> 16) & 0xffff;
+  u32 z = val >> 32;
+  if (render_state->version == GameVersion::JakX) {
+    z = std::min<u32>(z, 0xffffff);
+  }
+
+  handle_xyzf2_common(x << 16, y << 16, z, 0, render_state, prof, true);
+}
+
 void DirectRenderer::TestState::from_register(GsTest reg) {
   current_register = reg;
   alpha_test_enable = reg.alpha_test_enable();
@@ -1777,6 +1921,7 @@ void DirectRenderer::PrimitiveBuffer::push(const math::Vector<u8, 4>& rgba,
   v.xyzf[0] += x_off;
   v.xyzf[1] = (float)vert[1] / (float)UINT32_MAX;
   v.xyzf[1] += y_off;
+  v.xyzf[1] = SCREEN_TOP + (v.xyzf[1] - SCREEN_TOP) * y_scale;
   v.xyzf[2] = (float)vert[2] / (float)0xffffff;
   v.xyzf[3] = (float)vert[3];
   v.stq = stq;

@@ -58,10 +58,42 @@ inline long long switch_fs_now_ms() {
       .count();
 }
 
+// Longest wait for, and longest use of, the card since the log writer last looked (stall_watch.h).
+inline std::atomic<long long>& switch_fs_longest_wait_ms() {
+  static std::atomic<long long> v{0};
+  return v;
+}
+inline std::atomic<long long>& switch_fs_longest_hold_ms() {
+  static std::atomic<long long> v{0};
+  return v;
+}
+inline std::atomic<const char*>& switch_fs_longest_waiter() {
+  static std::atomic<const char*> v{"-"};
+  return v;
+}
+inline std::atomic<const char*>& switch_fs_longest_wait_owner() {
+  static std::atomic<const char*> v{"-"};
+  return v;
+}
+inline std::atomic<const char*>& switch_fs_longest_holder() {
+  static std::atomic<const char*> v{"-"};
+  return v;
+}
+
 class SwitchFsLockGuard {
  public:
   explicit SwitchFsLockGuard(const char* label) : m_label(label) {
-    switch_fs_mutex().lock();
+    if (!switch_fs_mutex().try_lock()) {
+      const long long t0 = switch_fs_now_ms();
+      const char* owner = switch_fs_owner_label().load(std::memory_order_relaxed);
+      switch_fs_mutex().lock();
+      const long long waited = switch_fs_now_ms() - t0;
+      if (waited > switch_fs_longest_wait_ms().load(std::memory_order_relaxed)) {
+        switch_fs_longest_wait_ms().store(waited, std::memory_order_relaxed);
+        switch_fs_longest_waiter().store(label, std::memory_order_relaxed);
+        switch_fs_longest_wait_owner().store(owner, std::memory_order_relaxed);
+      }
+    }
     // Only the outermost acquisition on this thread names the owner; recursive re-entry
     // must not overwrite it (or clear it on the inner release).
     m_outermost = (s_depth++ == 0);
@@ -72,6 +104,12 @@ class SwitchFsLockGuard {
   }
   ~SwitchFsLockGuard() {
     if (--s_depth == 0) {
+      const long long held =
+          switch_fs_now_ms() - switch_fs_owner_since_ms().load(std::memory_order_relaxed);
+      if (held > switch_fs_longest_hold_ms().load(std::memory_order_relaxed)) {
+        switch_fs_longest_hold_ms().store(held, std::memory_order_relaxed);
+        switch_fs_longest_holder().store(m_label, std::memory_order_relaxed);
+      }
       switch_fs_owner_label().store("(none)", std::memory_order_relaxed);
       switch_fs_owner_since_ms().store(0, std::memory_order_relaxed);
     }

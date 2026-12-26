@@ -188,6 +188,14 @@ FullScreenTexDraw::~FullScreenTexDraw() {
   glDeleteBuffers(1, &m_vertex_buffer);
 }
 
+void FullScreenTexDraw::draw_bound_shader(ScopedProfilerNode& prof) {
+  glBindVertexArray(m_vao);
+  glBindBuffer(GL_ARRAY_BUFFER, m_vertex_buffer);
+  prof.add_tri(2);
+  prof.add_draw_call();
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
 void FullScreenTexDraw::draw(const math::Vector4f& color,
                              const math::Vector2f& tex0,
                              const math::Vector2f& tex1,
@@ -347,6 +355,31 @@ void FramebufferCopier::copy_region_now(int render_fb_w,
                     GL_NEAREST             // filter
   );
 
+  glBindFramebuffer(GL_FRAMEBUFFER, render_fb);
+}
+
+void FramebufferCopier::copy_scaled_now(int render_fb_w,
+                                        int render_fb_h,
+                                        GLuint render_fb,
+                                        int w,
+                                        int h) {
+  if (m_fbo_width != w || m_fbo_height != h) {
+    m_fbo_width = w;
+    m_fbo_height = h;
+    // detach before redefining, see FIX 60 above
+    glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    glBindTexture(GL_TEXTURE_2D, m_fbo_texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_fbo_texture, 0);
+    ASSERT(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  }
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, render_fb);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_fbo);
+  glBlitFramebuffer(0, 0, render_fb_w, render_fb_h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
   glBindFramebuffer(GL_FRAMEBUFFER, render_fb);
 }
 

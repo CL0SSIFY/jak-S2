@@ -8,6 +8,7 @@
 #include <unistd.h>
 #endif
 
+#include "game/graphics/opengl_renderer/loader/loader_chunks.h"
 #include "LoaderStages.h"
 #include "game/runtime.h"  // g_game_version (jak2-only dk BCn path)
 
@@ -750,6 +751,19 @@ void fix89_decode_bcn_mip(const u8* src, u32 w, u32 h, bool is_bc1, u32* dst) {
   fix89_decode_bcn_mip_impl(src, w, h, is_bc1, dst);
 }
 
+// Jak X (AI-assisted): its fr3 textures are BC3 like jak2/jak3's, but the deko3d path only knew those
+// two games, so every texture was unpacked to RGBA8 (4x the texture memory traffic on the GPU).
+// Switch 1 only: drako3d has no deko3d patch 3, which small compressed mip levels need.
+// gk_dk_bcndecode.txt = unpack them again.
+static bool jakx_keeps_bcn() {
+#if defined(__SWITCH2__)
+  return false;
+#else
+  static const bool s_keep = access("sdmc:/switch/jakx/gk_dk_bcndecode.txt", F_OK) != 0;
+  return g_game_version == GameVersion::JakX && s_keep;
+#endif
+}
+
 void decode_level_bcn_to_rgba(tfrag3::Level& level) {
   static const bool s_disabled = access("sdmc:/gk_nodecode.txt", F_OK) == 0;
   if (s_disabled) {
@@ -765,7 +779,8 @@ void decode_level_bcn_to_rgba(tfrag3::Level& level) {
   // decode for a hardware A/B (the upload path then sees RGBA and skips the BCn
   // branch, so the A/B is now safe -- see the FIX 154 note in CLINE_HANDOFF.md).
   if (dkdev::is_up() &&
-      (g_game_version == GameVersion::Jak2 || g_game_version == GameVersion::Jak3)) {
+      (g_game_version == GameVersion::Jak2 || g_game_version == GameVersion::Jak3 ||
+       jakx_keeps_bcn())) {
     static bool s_jak3_reported = false;
     if (!s_jak3_reported && g_game_version == GameVersion::Jak3) {
       s_jak3_reported = true;
@@ -1057,7 +1072,8 @@ u64 add_texture(TexturePool& pool, const tfrag3::Texture& tex, bool is_common) {
       const u64 blocks = u64((tex.w + 3) / 4) * ((tex.h + 3) / 4);
       const u64 bytes0 = blocks * (is_bc1 ? 8 : 16);
       const bool dk_bcn_game = g_game_version == GameVersion::Jak2 ||
-                               g_game_version == GameVersion::Jak3;  // FIX 154: jak3 too
+                               g_game_version == GameVersion::Jak3 ||  // FIX 154: jak3 too
+                               jakx_keeps_bcn();
       // AI-assisted (jak2 mountain checkerboard, HW 2026-11-11): deko3d 0.5.0 mis-handles
       // block-compressed images exactly 32 px tall and >= 32 px wide (32x32, 64x32, 128x32:
       // the GPU samples them as black/white blocks, and the mip chain overwrites level 0).
@@ -1076,8 +1092,22 @@ u64 add_texture(TexturePool& pool, const tfrag3::Texture& tex, bool is_common) {
       static const bool s_no_h64decode =
           access("sdmc:/switch/jak3/gk_dk_noh64decode.txt", F_OK) == 0 ||
           access("sdmc:/switch/jak2/gk_dk_noh64decode.txt", F_OK) == 0;
-      const bool decode32 = dk_bcn_game && tex.h == 32 && tex.w >= 32;
-      const bool decode64 = dk_bcn_game && !s_no_h64decode && tex.h == 64 && tex.w >= 64;
+      // FIX 175 (AI-assisted, jak3 GPU perf): the "32 px tall" bug was deko3d's level-0 tile size,
+      // fixed in third-party/deko3d patch 3, so jak3 keeps these textures compressed with their
+      // whole mip chain (4x less texture memory traffic). gk_dk_bcndecode.txt = old decode path.
+      static const bool s_keep_bcn =
+          jakx_keeps_bcn() || (g_game_version == GameVersion::Jak3 &&
+                               access("sdmc:/switch/jak3/gk_dk_bcndecode.txt", F_OK) != 0);
+      static bool s_keep_reported = false;
+      if (!s_keep_reported) {
+        s_keep_reported = true;
+        dktexgpu::set_bcn_full_chain(s_keep_bcn);
+        switch_run_logf("[dk] loader: FIX175 32/64 px tall BCn %s",
+                        s_keep_bcn ? "kept compressed, full mips" : "decoded to RGBA8 (old path)");
+      }
+      const bool decode32 = dk_bcn_game && !s_keep_bcn && tex.h == 32 && tex.w >= 32;
+      const bool decode64 =
+          dk_bcn_game && !s_keep_bcn && !s_no_h64decode && tex.h == 64 && tex.w >= 64;
       if ((decode32 || decode64) &&
           !tex.mip_offsets.empty() &&
           u64(tex.mip_offsets[0]) + bytes0 <= tex.bcn_data.size()) {
@@ -1515,7 +1545,7 @@ class TextureLoaderStage : public LoaderStage {
         glBindTexture(GL_TEXTURE_2D, m_cur_tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, m_cur_row, tex.w, rows, GL_RGBA,
                         GL_UNSIGNED_BYTE,
-                        tex.data.data() + (size_t)m_cur_row * row_bytes);
+                        loader_chunks::rgba_row(tex.data.data(), tex.w, m_cur_row));
         m_cur_row += rows;
         if (timer.getMs() > LOAD_BUDGET) {
           return false;  // out of budget mid-texture; resume next frame
@@ -2023,7 +2053,7 @@ class TieLoadStage : public LoaderStage {
 class CollideLoaderStage : public LoaderStage {
  public:
   CollideLoaderStage() : LoaderStage("collide") {}
-  bool run(Timer& /*timer*/, LoaderInput& data) override {
+  bool run(Timer& timer, LoaderInput& data) override {
     if (m_done) {
       return true;
     }
@@ -2036,21 +2066,18 @@ class CollideLoaderStage : public LoaderStage {
       return false;
     }
 
-    u32 start = m_vtx;
-    u32 end =
-        std::min((u32)data.lev_data->level->collision.vertices.size(), start + STAGE_VERT_CHUNK);
-    upload_to_buffer(GL_ARRAY_BUFFER, data.lev_data->collide_vertices,
-                     start * sizeof(tfrag3::CollisionMesh::Vertex),
-                     (end - start) * sizeof(tfrag3::CollisionMesh::Vertex),
-                     data.lev_data->level->collision.vertices.data() + start);
-    m_vtx = end;
-
-    if (m_vtx == data.lev_data->level->collision.vertices.size()) {
-      m_done = true;
-      return true;
-    } else {
-      return false;
-    }
+    const auto& verts = data.lev_data->level->collision.vertices;
+    u32 sent = 0;
+    m_done = loader_chunks::upload(  // FIX 183
+        &m_vtx, (u32)verts.size(), sizeof(tfrag3::CollisionMesh::Vertex), MAX_STAGE_UPLOAD_KB,
+        &sent,
+        [&](u32 first, u32 count) {
+          upload_to_buffer(GL_ARRAY_BUFFER, data.lev_data->collide_vertices,
+                           first * sizeof(tfrag3::CollisionMesh::Vertex),
+                           count * sizeof(tfrag3::CollisionMesh::Vertex), verts.data() + first);
+        },
+        [&]() { return timer.getMs() > LOAD_BUDGET; });
+    return m_done;
   }
   void reset() override {
     m_opengl_created = false;
@@ -2067,7 +2094,13 @@ class CollideLoaderStage : public LoaderStage {
 class StallLoaderStage : public LoaderStage {
  public:
   StallLoaderStage() : LoaderStage("stall") {}
-  bool run(Timer&, LoaderInput& /*data*/) override {
+  bool run(Timer&, LoaderInput& data) override {
+    // don't stall merc only levels
+    const auto& level = *data.lev_data->level;
+    if (level.tfrag_trees.front().empty() && level.tie_trees.front().empty() &&
+        level.shrub_trees.empty() && level.hfrag.vertices.empty()) {
+      return true;
+    }
     m_count++;
     if (m_count > 10) {
       return true;
@@ -2091,7 +2124,7 @@ class HfragLoaderStage : public LoaderStage {
     m_idx = 0;
   }
 
-  bool run(Timer&, LoaderInput& data) override {
+  bool run(Timer& timer, LoaderInput& data) override {
     if (m_done) {
       return true;
     }
@@ -2108,35 +2141,38 @@ class HfragLoaderStage : public LoaderStage {
       m_opengl = true;
     }
 
+    // FIX 183: as much as this frame's budget allows, not one chunk per frame.
+    const auto& hfrag = data.lev_data->level->hfrag;
+    const auto out_of_time = [&]() { return timer.getMs() > LOAD_BUDGET; };
+    u32 sent = 0;
     if (!m_vtx_uploaded) {
-      u32 start = m_idx;
-      m_idx = std::min(start + STAGE_VERT_CHUNK,
-                      (u32)data.lev_data->level->hfrag.indices.size());
-      upload_to_buffer(GL_ARRAY_BUFFER, data.lev_data->hfrag_indices, start * sizeof(u32),
-                       (m_idx - start) * sizeof(u32),
-                       data.lev_data->level->hfrag.indices.data() + start);
-      if (m_idx != data.lev_data->level->hfrag.indices.size()) {
+      if (!loader_chunks::upload(
+              &m_idx, (u32)hfrag.indices.size(), sizeof(u32), MAX_STAGE_UPLOAD_KB, &sent,
+              [&](u32 first, u32 count) {
+                upload_to_buffer(GL_ARRAY_BUFFER, data.lev_data->hfrag_indices,
+                                 first * sizeof(u32), count * sizeof(u32),
+                                 hfrag.indices.data() + first);
+              },
+              out_of_time)) {
         return false;
-      } else {
-        m_idx = 0;
-        m_vtx_uploaded = true;
+      }
+      m_idx = 0;
+      m_vtx_uploaded = true;
+      if (sent != 0 && (out_of_time() || sent / 1024 >= MAX_STAGE_UPLOAD_KB)) {
+        return false;
       }
     }
 
-    u32 start = m_idx;
-    m_idx = std::min(start + STAGE_VERT_CHUNK, (u32)data.lev_data->level->hfrag.vertices.size());
-    upload_to_buffer(GL_ARRAY_BUFFER, data.lev_data->hfrag_vertices,
-                     start * sizeof(tfrag3::HfragmentVertex),
-                     (m_idx - start) * sizeof(tfrag3::HfragmentVertex),
-                     data.lev_data->level->hfrag.vertices.data() + start);
-
-    if (m_idx != data.lev_data->level->hfrag.vertices.size()) {
-      return false;
-    } else {
-      m_done = true;
-      return true;
-    }
-    return true;
+    m_done = loader_chunks::upload(
+        &m_idx, (u32)hfrag.vertices.size(), sizeof(tfrag3::HfragmentVertex), MAX_STAGE_UPLOAD_KB,
+        &sent,
+        [&](u32 first, u32 count) {
+          upload_to_buffer(GL_ARRAY_BUFFER, data.lev_data->hfrag_vertices,
+                           first * sizeof(tfrag3::HfragmentVertex),
+                           count * sizeof(tfrag3::HfragmentVertex), hfrag.vertices.data() + first);
+        },
+        out_of_time);
+    return m_done;
   }
 
  private:

@@ -26,6 +26,7 @@ int main(int argc, char** argv) {
   launcher::State s;
   s.installed[0] = s.installed[1] = true;
   s.installed[2] = false;
+  s.installed[3] = true;
   auto shot = [&](const char* suffix) {
     std::string p = std::string(argv[2]) + suffix;
     launcher::draw(fb.data(), launcher::kScreenW, s);
@@ -37,6 +38,9 @@ int main(int argc, char** argv) {
   shot("-sel0.png");
   s.selected = 1;
   shot("-sel1.png");
+  s.selected = 3;
+  shot("-sel3.png");
+  s.selected = 1;
   s.loading = true;
   shot("-loading.png");
   s.loading = false;

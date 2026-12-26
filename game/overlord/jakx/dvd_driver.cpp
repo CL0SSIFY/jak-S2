@@ -6,6 +6,7 @@
 #include "common/log/log.h"
 #include "common/util/Assert.h"
 #include "common/util/FileUtil.h"
+#include "common/util/FsLock.h"
 
 #include "game/overlord/jakx/isocommon.h"
 #include "game/overlord/jakx/overlord.h"
@@ -389,6 +390,7 @@ void CDvdDriver::read_from_file(const jakx::Block* block) {
     }
   }
 
+  SWITCH_FS_LOCK();  // FIX 199 (AI-assisted): as jak3
   FileCacheEntry* selected_entry = nullptr;
 
   // get a cache entry
@@ -612,6 +614,7 @@ void CDvdDriver::CompletionHandler(jakx::Block* block, int code) {
 }
 
 CDvdDriver::~CDvdDriver() {
+  SWITCH_FS_LOCK();  // FIX 199 (AI-assisted): as jak3
   for (auto& entry : m_file_cache) {
     if (entry.fp) {
       fclose(entry.fp);

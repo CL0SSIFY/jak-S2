@@ -3,6 +3,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 #include "fmt/color.h"
@@ -15,6 +16,10 @@
 #include "common/util/FileUtil.h"
 #include "common/util/FsLock.h"
 #include "common/util/string_util.h"
+#if defined(__SWITCH__)
+#include "game/switch/log_buffer.h"
+#include "game/switch/log_writer.h"
+#endif
 
 namespace lg {
 struct Logger {
@@ -37,6 +42,40 @@ struct Logger {
 };
 
 Logger gLogger;
+thread_local std::string* tl_print_capture = nullptr;
+
+#if defined(__SWITCH__)
+// AI-assisted: every line the game prints (format 0) used to be written to the SD card at once, with
+// the game thread waiting for it: 3 ms or more per line. In a Jak X race the collision code printed
+// "alloc-node() failed!" about 100 times per frame and the game fell to 3 fps. The text now goes to
+// memory and the background log thread writes it (log_writer.h).
+SwitchLogBuffer& game_log_buffer() {
+  static SwitchLogBuffer* s_buffer = new SwitchLogBuffer("log");  // never freed: used until exit
+  return *s_buffer;
+}
+
+void game_log_flush(int lock_ms) {
+  // lock order: filesystem lock, then the buffer's own lock inside take()
+  if (!switch_fs_mutex().try_lock_for(std::chrono::milliseconds(lock_ms))) {
+    return;  // the card is busy: the text stays buffered
+  }
+  if (gLogger.fp) {
+    int n = 0;
+    const char* text = game_log_buffer().take(&n);
+    if (n > 0) {
+      fwrite(text, n, 1, gLogger.fp);
+      fflush(gLogger.fp);
+    }
+  }
+  switch_fs_mutex().unlock();
+}
+
+void game_log_append(const char* text, size_t n) {
+  if (gLogger.fp) {
+    game_log_buffer().append(text, (int)n);
+  }
+}
+#endif
 
 namespace internal {
 const char* log_level_names[] = {"trace", "debug", "info", "warn", "error", "die", "die"};
@@ -57,6 +96,16 @@ void log_message(level log_level, LogTime& now, const char* message) {
   std::string time_string = fmt::format("[{}]", date_time_buffer);
 #endif
 
+#if defined(__SWITCH__)
+  if (log_level >= gLogger.file_log_level) {
+    const std::string line =
+        fmt::format("{} [{}] {}\n", time_string, log_level_names[int(log_level)], message);
+    game_log_append(line.c_str(), line.length());
+  }
+  if (log_level == level::die) {
+    game_log_flush(500);
+  }
+#else
   {
     // Lock order is always: filesystem lock, then logger lock. Other fsdev users (e.g.
     // FS_Close) log while holding the filesystem lock, so acquiring these in the opposite
@@ -88,6 +137,7 @@ void log_message(level log_level, LogTime& now, const char* message) {
       }
     }
   }
+#endif
 
   if (log_level == level::die) {
     fflush(stdout);
@@ -100,6 +150,13 @@ void log_message(level log_level, LogTime& now, const char* message) {
 }
 
 void log_print(const char* message) {
+  if (tl_print_capture) {
+    tl_print_capture->append(message);
+    return;
+  }
+#if defined(__SWITCH__)
+  game_log_append(message, strlen(message));
+#else
   {
     // We always immediately flush prints because since it has no associated level
     // it could be anything from a fatal error to a useless debug log.
@@ -121,9 +178,17 @@ void log_print(const char* message) {
       fflush(stderr);
     }
   }
+#endif
 }
 
 void log_vprintf(const char* format, va_list arg_list) {
+#if defined(__SWITCH__)
+  char text[2048];
+  const int n = vsnprintf(text, sizeof(text), format, arg_list);
+  if (n > 0) {
+    game_log_append(text, n < (int)sizeof(text) ? n : sizeof(text) - 1);
+  }
+#else
   {
     // We always immediately flush prints because since it has no associated level
     // it could be anything from a fatal error to a useless debug log.
@@ -146,6 +211,7 @@ void log_vprintf(const char* format, va_list arg_list) {
       fflush(stderr);
     }
   }
+#endif
 }
 }  // namespace internal
 
@@ -203,6 +269,9 @@ void set_file(const std::string& filename,
     gLogger.fp = file_util::open_file(complete_filename.c_str(), "w");
   }
   ASSERT(gLogger.fp);
+#if defined(__SWITCH__)
+  switch_log_writer_register(2, game_log_flush, [] { return game_log_buffer().pending(); });
+#endif
 }
 
 void set_flush_level(level log_level) {
@@ -225,6 +294,10 @@ void set_max_debug_levels() {
 
 void disable_ansi_colors() {
   gLogger.disable_colors = true;
+}
+
+void set_thread_print_capture(std::string* buffer) {
+  tl_print_capture = buffer;
 }
 
 void initialize() {
@@ -266,6 +339,9 @@ void initialize() {
 }
 
 void finish() {
+#if defined(__SWITCH__)
+  game_log_flush(500);
+#endif
   {
     // Lock order is always: filesystem lock, then logger lock. Other fsdev users (e.g.
     // FS_Close) log while holding the filesystem lock, so acquiring these in the opposite
