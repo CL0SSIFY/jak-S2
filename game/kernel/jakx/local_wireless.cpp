@@ -28,6 +28,11 @@ namespace {
 bool g_active = false;
 bool g_connected = false;
 u32 g_ip = 0;
+#ifdef __SWITCH__
+// Which ldn service we opened. The system service's local-wireless path does NOT use the
+// authentication challenge that fails console-to-console (0x28cb), so we try it first.
+LdnServiceType g_service_type = LdnServiceType_User;
+#endif
 
 #ifdef __SWITCH__
 
@@ -159,7 +164,7 @@ void close_all() {
     case LdnState_Error:
       // the system took the radio away (sleep, flight mode): start over
       ldnExit();
-      ok("restart", ldnInitialize(LdnServiceType_User));
+      ok("restart", ldnInitialize(g_service_type));
       break;
     default:
       break;
@@ -277,11 +282,35 @@ bool available() {
   return true;
 }
 
+// Open ldn. Prefer ldn:s (system): per the LDN docs the authentication challenge that rejects
+// a Switch 1 <-> Switch 2 join (0x28cb) is only used by the user service, so the system path may
+// let the two consoles connect. If the system service is not granted to homebrew, fall back to
+// the user service (today's behaviour). gk_ldn_user.txt forces the user service.
+bool open_ldn() {
+  bool force_user = false;
+  if (FILE* fp = fopen("sdmc:/switch/jakx/gk_ldn_user.txt", "r")) {
+    force_user = true;
+    fclose(fp);
+  }
+  if (!force_user) {
+    const Result rc = ldnInitialize(LdnServiceType_System);
+    if (R_SUCCEEDED(rc)) {
+      g_service_type = LdnServiceType_System;
+      lg::info("[wireless] using the system service (ldn:s)");
+      return true;
+    }
+    lg::warn("[wireless] system service refused (0x{:x}), using the user service", (u32)rc);
+    ldnExit();  // drop any half-open state before the fallback
+  }
+  g_service_type = LdnServiceType_User;
+  return ok("start", ldnInitialize(LdnServiceType_User));
+}
+
 bool start() {
   if (g_active) {
     return true;
   }
-  if (!ok("start", ldnInitialize(LdnServiceType_User))) {
+  if (!open_ldn()) {
     return false;
   }
   g_thread_stop = false;
