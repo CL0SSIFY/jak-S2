@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OpenGOAL Switch 2 SD Tool (AI-assisted) - turn your own Jak 1/2/3 ISOs into a
+OpenGOAL Switch 2 SD Tool (AI-assisted) - turn your own Jak 1/2/3/X ISOs into a
 ready-to-copy Switch 2 SD card tree.  Python stdlib only; Windows and Linux.
 
 The Switch 2 build is ONE multi-game NRO (the launcher with cover art) instead
@@ -42,7 +42,10 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
-GAMES = ("jak1", "jak2", "jak3")
+GAMES = ("jak1", "jak2", "jak3", "jakx")
+# Jak X is a separate OpenGOAL engine: unlike jak1/2/3 (run in-process by the launcher), it is
+# launched as its own sdmc:/switch/jakx/gk.nro, which ships in the bundle and is installed per-game.
+JAKX_ENGINE_GAMES = ("jakx",)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 IS_WINDOWS = os.name == "nt"
 EXE_EXT = ".exe" if IS_WINDOWS else ""
@@ -144,6 +147,18 @@ def find_launcher_nro() -> Path | None:
     return None
 
 
+def find_jakx_gk() -> Path | None:
+    """Jak X's own engine NRO (installed to switch/jakx/gk.nro). Bundled under switch2/jakx/,
+    or a local SWITCH_GAME=jakx build."""
+    cands = [REPO_ROOT / "switch2" / "jakx" / "gk.nro",
+             REPO_ROOT / "build-switch2" / "game" / "gk.nro"]
+    cands += sorted(REPO_ROOT.glob("build-switch2*/game/gk.nro"))
+    for c in cands:
+        if c.is_file() and _file_contains(c, b"sdmc:/switch/jakx/gk.nro"):
+            return c
+    return None
+
+
 def find_covers_dir() -> Path | None:
     for c in (REPO_ROOT / "switch2" / "covers", REPO_ROOT / "covers"):
         if c.is_dir():
@@ -229,6 +244,13 @@ def package_game(game: str, all_languages: bool, emit, progress, cancel) -> Path
     copy_tree(REPO_ROOT / "out" / game, data_dir / "out" / game, progress, cancel,
               ignore=_voice_filter(all_languages))
     (app_dir / "README.txt").write_text(README_TMPL.format(game=game), encoding="utf-8")
+    if game in JAKX_ENGINE_GAMES:
+        gk = find_jakx_gk()
+        if gk is None:
+            raise base.StageError(
+                "jakx: its engine gk.nro was not found (ships in the tool's switch2/jakx/ folder).")
+        shutil.copy2(gk, app_dir / "gk.nro")
+        emit(f"[{game}] engine: {gk} -> {app_dir / 'gk.nro'}")
     return app_dir
 
 
@@ -291,6 +313,9 @@ def install_to_sd(sd_root: Path, games: list[str], emit, progress, cancel) -> No
         emit(f"[{game}] installing -> {dst}")
         copy_tree(src / "data", dst / "data", progress, cancel)
         shutil.copy2(src / "README.txt", dst / "README.txt")
+        if (src / "gk.nro").is_file():   # Jak X: its own engine, alongside the data folder
+            shutil.copy2(src / "gk.nro", dst / "gk.nro")
+            emit(f"[{game}] engine gk.nro installed")
 
 
 # --------------------------------------------------------------------------
@@ -360,7 +385,7 @@ def cli(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=APP_TITLE)
     ap.add_argument("--cli", action="store_true")
     ap.add_argument("--iso", action="append", default=[], metavar="GAME=PATH",
-                    help="jak1|jak2|jak3 = ISO file or extracted folder (repeatable)")
+                    help="jak1|jak2|jak3|jakx = ISO file or extracted folder (repeatable)")
     ap.add_argument("--package-only", action="store_true",
                     help="skip the extractor; package already compiled out/<game>")
     ap.add_argument("--games", default="", help="with --package-only: e.g. jak1,jak3")

@@ -8,6 +8,7 @@
 #     scripts/switch/switch2_sd_tool.py   drop-your-ISO tool (GUI + CLI)
 #     bin/extractor[.exe] bin/goalc[.exe] prebuilt extractor (needs --instruction-set arm64)
 #     switch2/opengoal.nro                prebuilt launcher + runtime for Jak 1/2/3
+#     switch2/jakx/gk.nro                 prebuilt Jak X engine (its own, launcher spawns it)
 #     goal_src/ decompiler/ game/ ...     game source the extractor compiles from (git HEAD)
 #
 # No game data, no cover art: players use their own ISO, covers are optional.
@@ -32,6 +33,11 @@ EXTRACTOR_TAG="${EXTRACTOR_TAG:-v.1.1.4-Beta-deko3D}"
 [ -f "$NRO" ] || { echo "missing NRO: $NRO" >&2; exit 1; }
 grep -aq "sdmc:/switch/opengoal/opengoal.nro" "$NRO" \
   || { echo "$NRO is not the multi-game launcher build (SWITCH_GAME=all)" >&2; exit 1; }
+# Jak X is a separate engine the launcher spawns (sdmc:/switch/jakx/gk.nro); ship it too.
+JAKX_GK="${JAKX_GK:-build-switch2/game/gk.nro}"
+[ -f "$JAKX_GK" ] || { echo "missing Jak X engine NRO: $JAKX_GK (build with SWITCH_GAME=jakx)" >&2; exit 1; }
+grep -aq "sdmc:/switch/jakx/gk.nro" "$JAKX_GK" \
+  || { echo "$JAKX_GK is not a SWITCH_GAME=jakx build" >&2; exit 1; }
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "working tree has uncommitted changes; commit first so the bundle matches git" >&2
   exit 1
@@ -40,19 +46,24 @@ fi
 rm -rf "$OUT"; mkdir -p "$OUT/dl"
 SHA="$(git rev-parse --short HEAD)"
 
-echo "== fetching extractor binaries ($EXTRACTOR_REPO $EXTRACTOR_TAG)"
-gh release download "$EXTRACTOR_TAG" -R "$EXTRACTOR_REPO" -D "$OUT/dl" \
-  -p extractor-linux-x86_64.tar.gz -p extractor-windows-x86_64.zip
+# Jak X needs a jakx-capable extractor; fildicio's upstream release predates Jak X, so we can't
+# just download it. Provide local builds per platform (each dir holds extractor[.exe] + goalc[.exe],
+# and any .dll for Windows). A platform without a dir is skipped. For a Linux host build:
+#   EXTRACTOR_LINUX_DIR=build-host/decompiler  (goalc is in build-host/goalc)
+EXTRACTOR_LINUX_DIR="${EXTRACTOR_LINUX_DIR:-}"
+EXTRACTOR_WINDOWS_DIR="${EXTRACTOR_WINDOWS_DIR:-}"
+echo "== extractor sources: linux='${EXTRACTOR_LINUX_DIR:-none}' windows='${EXTRACTOR_WINDOWS_DIR:-none}'"
 
 write_readme() { # $1 = platform name, $2 = file
   cat > "$2" <<EOF
-OpenGOAL for Nintendo Switch 2 - Jak 1, 2 and 3 ($1)
-=====================================================
+OpenGOAL for Nintendo Switch 2 - Jak 1, 2, 3 and Jak X ($1)
+===========================================================
 Unofficial, beta. Built from commit $SHA.
 Made with AI assistance; see AI_PR_NOTICE.md.
 
 NO GAME DATA IS INCLUDED. You need your own copy of the games as ISO files
-(Jak and Daxter: The Precursor Legacy, Jak II, Jak 3 - PS2, NTSC-U tested).
+(Jak and Daxter: The Precursor Legacy, Jak II, Jak 3, Jak X: Combat Racing
+- PS2, NTSC-U tested).
 
 What you need
 -------------
@@ -112,11 +123,11 @@ make_bundle() { # $1 = linux|windows
     | tar -x -C "$stage"
   mkdir -p "$stage/bin" "$stage/switch2"
   cp "$NRO" "$stage/switch2/opengoal.nro"
+  mkdir -p "$stage/switch2/jakx"; cp "$JAKX_GK" "$stage/switch2/jakx/gk.nro"
   local tmp="$OUT/stage-$1/x"; mkdir -p "$tmp"
   if [ "$plat" = windows ]; then
-    (cd "$tmp" && unzip -q "$ROOT/$OUT/dl/extractor-windows-x86_64.zip")
-    cp "$tmp"/extractor.exe "$tmp"/goalc.exe "$stage/bin/"
-    cp "$tmp"/*.dll "$stage/bin/" 2>/dev/null || true
+    cp "$EXTRACTOR_WINDOWS_DIR"/extractor.exe "$EXTRACTOR_WINDOWS_DIR"/goalc.exe "$stage/bin/"
+    cp "$EXTRACTOR_WINDOWS_DIR"/*.dll "$stage/bin/" 2>/dev/null || true
     write_readme Windows "$stage/START-HERE.txt"
     printf '@echo off\r\ncd /d "%%~dp0"\r\npython scripts\\switch\\switch2_sd_tool.py %%*\r\nif errorlevel 1 pause\r\n' \
       > "$stage/Start SD Tool.bat"
@@ -124,8 +135,7 @@ make_bundle() { # $1 = linux|windows
     rm -rf "$tmp"
     (cd "$OUT/stage-$1" && zip -qr -X "$ROOT/$OUT/opengoal-switch2-windows-x86_64.zip" opengoal-switch2)
   else
-    tar -xzf "$OUT/dl/extractor-linux-x86_64.tar.gz" -C "$tmp"
-    install -m755 "$tmp"/extractor "$tmp"/goalc "$stage/bin/"
+    install -m755 "$EXTRACTOR_LINUX_DIR"/extractor "$EXTRACTOR_LINUX_DIR"/goalc "$stage/bin/"
     write_readme Linux "$stage/START-HERE.txt"
     printf '#!/bin/sh\ncd "$(dirname "$0")" && exec python3 scripts/switch/switch2_sd_tool.py "$@"\n' \
       > "$stage/start-sd-tool.sh"
@@ -135,8 +145,8 @@ make_bundle() { # $1 = linux|windows
   fi
 }
 
-make_bundle linux
-make_bundle windows
+if [ -n "$EXTRACTOR_LINUX_DIR" ]; then make_bundle linux; else echo "== skipping linux bundle (set EXTRACTOR_LINUX_DIR)"; fi
+if [ -n "$EXTRACTOR_WINDOWS_DIR" ]; then make_bundle windows; else echo "== skipping windows bundle (set EXTRACTOR_WINDOWS_DIR)"; fi
 cp "$NRO" "$OUT/opengoal.nro"
-(cd "$OUT" && sha256sum opengoal.nro opengoal-switch2-*.{zip,tar.gz} > SHA256SUMS.txt)
+(cd "$OUT" && sha256sum opengoal.nro $(ls opengoal-switch2-linux-x86_64.tar.gz opengoal-switch2-windows-x86_64.zip 2>/dev/null) > SHA256SUMS.txt)
 echo "== done"; ls -la "$OUT"; cat "$OUT/SHA256SUMS.txt"
